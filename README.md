@@ -115,8 +115,9 @@ at a time, and Enter opens the commits.
 
 **Push.** `P` reads the repos again and then asks. The question lists every
 commit that would go out and where it would go, with a `+` before those that were
-not in the table yet. It also names the selected repos it skips, with the reason,
-and tags that stay behind. Only `y` pushes. Enter does nothing, and Esc cancels.
+not in the table yet. It also names the tags that stay behind, and the selected
+repos it skips: those with commits it cannot push, and those that are missing or
+unreadable. Only `y` pushes. Enter does nothing, and Esc cancels.
 
 **Pull.** `p` fetches and then fast-forwards, without a question.
 
@@ -132,10 +133,11 @@ Only opening the view, `r`, `p` and a push you confirmed do. So pull counts are 
 of the last fetch, and once that is 10 minutes old, the view says so.
 
 **Links.** `o` opens the browser. A commit you have not pushed has no page yet,
-so `o` opens the repo's page instead. With no browser to open, as over SSH, the
-view shows the address. Only repos on github.com have links.
+so `o` opens the repo's page instead. Without a desktop, as over SSH, or if the
+program that opens links does not start, the view shows the address. Only repos
+on github.com have links.
 
-Set `NO_COLOR` to turn colors off.
+Set `NO_COLOR=1` to turn colors off.
 
 ## Commands
 
@@ -346,9 +348,11 @@ holds the rules for changes.
    rehearses everything except publishing.
 3. Push the tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The
    workflow then runs again and creates the GitHub release.
-4. Copy the formula from the summary of the tag's run to `Formula/outbox.rb` in
-   the tap, then commit and push it. The formula from a rehearsal points at a
-   commit, not at the release.
+4. Once that run has passed, copy the formula from its summary to
+   `Formula/outbox.rb` in the tap, then commit and push it. A formula builds the
+   commit of the run it comes from, so do not take it from a rehearsal.
+
+Do not move a tag once it is pushed. A tag ruleset on GitHub can prevent that.
 
 Before the first release, choose the tap and put its name under
 [Install](#install).
