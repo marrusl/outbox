@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "drawn(&app(&[]))"
+---
+No repos found under ~/Work, 3 levels deep. Check roots and depth in
+~/.config/outbox/config.toml
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+No repos found.
+space select | a all | p pull | P push | enter commits | o GitHub | ? help

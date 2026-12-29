@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(&demo(), w, h))"
+---
+  Repo                    push pull  State
+>*api                       54       1 changed
+ *billing                   12
+ *website                    5
+  scratch                    3       no remote
+ *mobile                     1    2  diverged
+  handbook                        3
+  infra                              fetch failed
+  notes
+
+
+
+
+
+
+
+
+
+
+
+
+
+4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
+space select | a all | p pull | P push | enter commits | o GitHub | ? help

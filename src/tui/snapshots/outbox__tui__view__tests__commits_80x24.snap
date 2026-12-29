@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(&a, w, h))"
+---
+api  main -> example/api main
+https://github.com/example/api
+
+To push (54)
+1e389fc docs: add pinned reference files
+fd4574d docs: vet the reference files
+59ac008 docs: compare the options (v0.9.2)
+fdddd2e docs: check the second round
+a000004 feat: add part 50
+a000005 feat: add part 49
+a000006 feat: add part 48
+a000007 feat: add part 47
+a000008 feat: add part 46
+a000009 feat: add part 45
+a00000a feat: add part 44
+                                                                      1-11 of 54
+
+
+
+
+
+
+4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
+space select | a all | p pull | P push | esc back | o GitHub | ? help

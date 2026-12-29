@@ -14,7 +14,7 @@ use rustix::io::retry_on_intr;
 use rustix::termios::{QueueSelector, tcflush};
 
 use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
-use crate::config::{Config, ConfigError, EXAMPLE, Root, Source};
+use crate::config::{Config, ConfigError, EXAMPLE, Source};
 use crate::discover::{NameError, Repo, closest, discover, resolve};
 use crate::fetch::{fetch_all, read_all};
 use crate::git::{Git, Stop, StopLevel};
@@ -38,7 +38,7 @@ const FISH_SCRIPT: &str = include_str!("../completions/outbox.fish");
 /// What `summary` prints when its count may leave something out.
 const SETUP_PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
 /// The heading of the name column.
-const NAME_HEADING: &str = "Repo";
+pub(crate) const NAME_HEADING: &str = "Repo";
 /// How often the wait for an answer looks for a Ctrl+C.
 const ANSWER_POLL: Duration = Duration::from_millis(100);
 /// More than the longest line a terminal gives at once: 1024 bytes on macOS and
@@ -695,19 +695,25 @@ fn count(status: &RepoStatus) -> usize {
 
 /// Said when the config leads to no repo at all.
 fn nothing_found(config: &Config, source: &Source) -> String {
-    let place = |root: &Root| {
-        let levels = if root.depth == 1 { "level" } else { "levels" };
-        let path = short_path(&root.path, &source.home);
-        format!("{path}, {} {levels} deep", root.depth)
+    let roots = config.roots.iter();
+    let roots = roots.map(|root| (short_path(&root.path, &source.home), root.depth));
+    let text = no_repos(roots, &short_path(&source.path, &source.home));
+    text + "\n"
+}
+
+/// Where no repo was found: each folder with its depth, and the config file.
+pub(crate) fn no_repos(roots: impl Iterator<Item = (Clean, u8)>, config: &Clean) -> String {
+    let place = |(path, depth)| {
+        let levels = if depth == 1 { "level" } else { "levels" };
+        format!("{path}, {depth} {levels} deep")
     };
-    let places: Vec<_> = config.roots.iter().map(place).collect();
+    let places: Vec<_> = roots.map(place).collect();
     let under = if places.is_empty() {
         String::new()
     } else {
         format!(" under {}", places.join(", or "))
     };
-    let path = short_path(&source.path, &source.home);
-    format!("No repos found{under}. Check roots and depth in {path}\n")
+    format!("No repos found{under}. Check roots and depth in {config}")
 }
 
 /// A path with `~` for the home folder.
@@ -756,6 +762,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::config::Root;
 
     /// What the arguments ask for, in words.
     fn describe(cli: &Cli) -> String {

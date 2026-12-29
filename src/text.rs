@@ -113,6 +113,42 @@ pub fn cut_middle(text: &str, max: usize) -> String {
     format!("{start}{CUT_MARK}{end}")
 }
 
+/// Break into at most `rows` lines of `max` columns, at spaces where that
+/// works. A word too long for a line of its own starts on the current one. The
+/// last line ends in `~` if anything was lost.
+pub fn wrap(text: &str, max: usize, rows: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while max > 0 && !rest.is_empty() && lines.len() < rows {
+        let fitting = start_within(rest, max);
+        if fitting.is_empty() || lines.len() + 1 == rows || width(rest) <= max {
+            lines.push(cut_end(rest, max));
+            break;
+        }
+        let end = line_end(rest, fitting.len(), max);
+        lines.push(rest[..end].to_owned());
+        rest = rest[end..].strip_prefix(' ').unwrap_or(&rest[end..]);
+    }
+    lines
+}
+
+/// Where to end a line when `fitting` bytes of `text` fit in it.
+fn line_end(text: &str, fitting: usize, max: usize) -> usize {
+    if text[fitting..].starts_with(' ') {
+        return fitting;
+    }
+    let Some(space) = text[..fitting].rfind(' ') else {
+        return fitting;
+    };
+    let word = text[space + 1..].split(' ').next().unwrap_or_default();
+    let only_spaces = text[..space].trim().is_empty();
+    if only_spaces || width(word) > max {
+        fitting
+    } else {
+        space
+    }
+}
+
 /// The start of `text`, as much of it as fits in `max` columns.
 fn start_within(text: &str, max: usize) -> &str {
     let cuts = char_cuts(text);
@@ -243,6 +279,34 @@ mod tests {
         assert_eq!(cut_middle("bootstrap-website", 9), "boot~site");
         assert_eq!(cut_end("\u{65e5}\u{672c}\u{8a9e}", 4), "\u{65e5}~");
         assert!(width(&cut_middle("\u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}", 6)) <= 6);
+    }
+
+    #[test]
+    fn wraps_at_spaces() {
+        for (text, max, rows, want) in [
+            ("", 5, 3, &[][..]),
+            ("one two", 7, 3, &["one two"]),
+            ("one two three", 7, 3, &["one two", "three"]),
+            ("one two three", 6, 3, &["one", "two", "three"]),
+            ("one two three", 7, 1, &["one tw~"]),
+            ("one two three four", 7, 2, &["one two", "three ~"]),
+            // Too long for any line, so nothing is gained by a new one.
+            ("at abcdefghij k", 6, 9, &["at abc", "defghi", "j k"]),
+            ("  indented text", 10, 9, &["  indented", "text"]),
+            ("     longer", 7, 9, &["     lo", "nger"]),
+            (
+                "\u{65e5}\u{672c}\u{8a9e}",
+                5,
+                9,
+                &["\u{65e5}\u{672c}", "\u{8a9e}"],
+            ),
+            // No room for even one character, or none at all.
+            ("\u{65e5}\u{672c}", 1, 9, &["~"]),
+            ("abc", 0, 9, &[]),
+            ("abc", 9, 0, &[]),
+        ] {
+            assert_eq!(wrap(text, max, rows), want, "{text:?} {max} {rows}");
+        }
     }
 
     #[test]

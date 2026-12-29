@@ -1,0 +1,34 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(&a, 100, 30))"
+---
+  Repo                    push pull  State          | mobile  main
+ *api                       54       1 changed      | https://github.com/example/mobile
+ *billing                   12                      | This branch and its upstream each have commits
+ *website                    5                      | the other lacks. Merge or rebase it yourself.
+  scratch                    3       no remote      |
+>*mobile                     1    2  diverged       | To push (1)
+  handbook                        3                 | b000000 commit 0 of mobile
+  infra                              fetch failed   | To pull (2)
+  notes                                             | b000001 commit 1 of mobile
+                                                    | b000002 commit 2 of mobile
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+
+4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
+space select | a all | p pull | P push | enter commits | o GitHub | ? help
