@@ -1,9 +1,11 @@
 //! Read and check the config file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::OFlags;
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
@@ -96,7 +98,7 @@ pub struct Source {
 impl Source {
     /// Read the file and check all of it.
     pub fn load(&self) -> Result<Config, ConfigError> {
-        let bytes = fs::read(&self.path).map_err(|source| {
+        let bytes = read_regular(&self.path).map_err(|source| {
             let path = self.path.clone();
             if source.kind() == io::ErrorKind::NotFound {
                 ConfigError::Missing(path)
@@ -113,6 +115,24 @@ impl Source {
             .map_err(|error| invalid(error.valid_up_to(), "not UTF-8 text".to_owned()))?;
         parse(text, &self.home).map_err(|mistake| invalid(mistake.at, mistake.message))
     }
+}
+
+/// The whole of a regular file, or of one that a symlink leads to. Anything
+/// else is refused, because a pipe or a device can keep a read waiting for ever,
+/// and Tab completion reads the config while a person types.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    // Without this flag, opening a pipe that has no writer waits for one.
+    let mut file = fs::File::options()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)?;
+    // Of the open file, so that the path cannot change in between.
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A mistake and the byte where it starts.

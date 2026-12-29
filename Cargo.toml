@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 ratatui = "0.30.2"
-rustix = { version = "1.1", features = ["event", "process", "stdio", "termios", "time"] }
+rustix = { version = "1.1", features = ["event", "fs", "process", "stdio", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4"
 strsim = "0.11"

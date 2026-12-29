@@ -3,14 +3,21 @@
 
 mod support;
 
+use std::fs::{File, FileTimes};
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use support::{World, behind};
+
+/// What `summary` prints when something is wrong with the setup.
+const PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
+/// How long a command gets with a config that could keep it waiting.
+const CONFIG_WAIT: Duration = Duration::from_secs(10);
 
 /// What it wrote to stdout.
 fn text(out: &Output) -> String {
@@ -61,7 +68,6 @@ fn status_fetch_reports_failures() {
 
 #[test]
 fn summary_never_fails_a_greeting() {
-    const PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
     let w = World::new();
     let r = w.repo("api");
     let run = |config: &str| {
@@ -78,6 +84,85 @@ fn summary_never_fails_a_greeting() {
         run("roots = [\"{w}/work\", \"{w}/gone\"]"),
         format!("1 repo, 1 commit to push\n{PROBLEM}")
     );
+}
+
+/// Run it, and kill it if it takes too long. Its input stays open until it ends.
+fn output_in_time(mut command: Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > CONFIG_WAIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still waiting after {CONFIG_WAIT:?}: {command:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// What `__names`, `status` and `summary` make of a config that is refused.
+/// Each gets a pipe for its input, which nothing is written to or closes.
+fn check_refused(w: &World, config: &str) {
+    let run = |verb: &str| {
+        let mut command = w.command(&[verb, "--config", config]);
+        command.stdin(Stdio::piped());
+        let out = output_in_time(command);
+        (code(&out), text(&out), errors(&out))
+    };
+    assert_eq!(run("__names"), (0, String::new(), String::new()));
+    let reason = format!("outbox: cannot read {config}: not a regular file\n");
+    assert_eq!(run("status"), (2, String::new(), reason));
+    assert_eq!(run("summary"), (0, PROBLEM.to_owned(), String::new()));
+}
+
+fn fifo(w: &World) -> PathBuf {
+    let path = w.path().join("fifo.toml");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    path
+}
+
+#[test]
+fn a_fifo_config_with_a_writer_is_refused() {
+    let w = World::new();
+    let path = fifo(&w);
+    // For reading too, so that opening it does not wait for a reader.
+    let _writer = File::options().read(true).write(true).open(&path).unwrap();
+    check_refused(&w, path.to_str().unwrap());
+}
+
+#[test]
+fn a_fifo_config_without_a_writer_is_refused() {
+    let w = World::new();
+    check_refused(&w, fifo(&w).to_str().unwrap());
+}
+
+#[test]
+fn standard_input_as_a_config_is_refused() {
+    check_refused(&World::new(), "/dev/stdin");
+}
+
+#[test]
+fn a_folder_as_a_config_is_refused() {
+    let w = World::new();
+    check_refused(&w, w.path().to_str().unwrap());
+}
+
+#[test]
+fn a_config_behind_a_symlink_is_read() {
+    let w = World::new();
+    w.repo("api");
+    let link = w.path().join("link.toml");
+    symlink(w.config("roots = [\"{w}/work\"]"), &link).unwrap();
+    let out = output_in_time(w.command(&["__names", "--config", link.to_str().unwrap()]));
+    assert_eq!((code(&out), text(&out)), (0, "api\n".to_owned()));
 }
 
 #[test]
@@ -272,20 +357,30 @@ fn an_interrupt_during_the_folder_search_ends_it_at_once() {
     const SIGINT: i32 = 2;
 
     let w = World::new();
-    let c = w.path().join("pipe.toml");
+    let c = w.path().join("slow.toml");
     // Telling this many entries with one name apart takes far longer than the
     // test waits. It stands in for a folder that does not answer.
     let names: String = (0..2000).map(|n| format!("\"/gone/{n}/api\",")).collect();
     for command in ["status", "summary"] {
-        assert!(Command::new("mkfifo").arg(&c).status().unwrap().success());
+        std::fs::write(&c, format!("repos = [{names}]")).unwrap();
+        // A read moves an access time that is older than the last change, on
+        // macOS and on Linux as usually mounted. So this shows the read.
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        let times = FileTimes::new().set_accessed(long_ago);
+        let file = File::options().write(true).open(&c).unwrap();
+        file.set_times(times).unwrap();
+        let accessed = || std::fs::metadata(&c).unwrap().accessed().unwrap();
+        let before = accessed();
         let command_line = w.command(&[command, "--config", c.to_str().unwrap()]);
         let mut child = with_default_interrupt(&command_line)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        // Waits until the command has opened it.
-        std::fs::write(&c, format!("repos = [{names}]")).unwrap();
-        std::fs::remove_file(&c).unwrap();
+        let started = Instant::now();
+        while accessed() == before {
+            assert!(started.elapsed() < CONFIG_WAIT, "{command} read no config");
+            thread::sleep(Duration::from_millis(10));
+        }
         thread::sleep(Duration::from_millis(300));
         let interrupted = Instant::now();
         let pid = child.id().to_string();
