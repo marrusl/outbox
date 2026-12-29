@@ -33,7 +33,7 @@ const DEFAULT_REMOTE: &str = "origin";
 /// Branches that are not worth naming in the State column.
 const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
 const REMOTE_REFS: &str = "refs/remotes/";
-const BRANCH_REFS: &str = "refs/heads/";
+pub(crate) const BRANCH_REFS: &str = "refs/heads/";
 /// How git lists a tag next to a commit.
 const TAG_MARK: &str = "tag: refs/tags/";
 /// What git lists next to the oldest commit of a shallow clone.

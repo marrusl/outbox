@@ -7,13 +7,16 @@ use std::path::PathBuf;
 use crate::batch::Outcome;
 use crate::discover::Repo;
 use crate::git::{CommitId, End, Git, GitOutput};
-use crate::status::{self, Block, Commit, PushTarget, READ_LIMIT, RepoStatus};
+use crate::status::{self, BRANCH_REFS, Block, Commit, PushTarget, READ_LIMIT, RepoStatus};
 use crate::text::{Clean, width};
 
 /// What `git merge-base --is-ancestor` exits with when it is not one.
 const NOT_AN_ANCESTOR: i32 = 1;
 /// How git marks a branch in `--porcelain` output: sent, already there, refused.
 const SENT: &str = " ";
+/// Sent too, but by force or to a new branch or tag. The push here asks for
+/// neither.
+const SENT_OTHERWISE: [&str; 2] = ["+", "*"];
 const UP_TO_DATE: &str = "=";
 const REFUSED: &str = "!";
 /// Why git refuses when the remote has commits this repo lacks.
@@ -295,6 +298,11 @@ fn push_args<'a>(target: &'a PushTarget, refspec: &'a str) -> [&'a str; 6] {
 /// A hook can print anything, git's own lines included. So a push counts as
 /// done only if git also ended with success, and the line that counts is the
 /// last one for this commit and branch: git prints its own after the hook ran.
+///
+/// A line that says the commit was sent, on its own, still means that it may
+/// have been. Git also fails when the remote has it all and only something
+/// after that went wrong. And `heads/<branch>` is a short name, so a remote
+/// that lost the branch can take it for another one.
 fn result(
     confirmed: &ConfirmedPush,
     newer: usize,
@@ -306,13 +314,16 @@ fn result(
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines: Vec<_> = stdout.lines().collect();
-    let own = own_line(&lines, &confirmed.target);
+    let target = &confirmed.target;
+    let own = own_line(&lines, target);
+    let elsewhere = sent_elsewhere(&lines, target);
     let (flag, summary) = own.map_or(("", ""), |(_, flag, summary)| (flag, summary));
     let outcome = match (out.end, flag) {
         // It may have reached the remote before it was ended.
         (End::Stopped | End::TimedOut, _) => Outcome::Unknown,
         (End::Exited(0), SENT) => Outcome::Pushed(confirmed.count),
         (End::Exited(0), UP_TO_DATE) => Outcome::AlreadyPushed,
+        (End::Exited(_), flag) if is_sent(flag) || elsewhere.is_some() => Outcome::Unknown,
         (End::Exited(_), _) => Outcome::PushFailed,
     };
     if let Some((at, ..)) = own
@@ -325,12 +336,18 @@ fn result(
 
     let mut add = |line: &str| output.push(Clean::new(line));
     if outcome == Outcome::AlreadyPushed {
-        add("GitHub already had these commits.");
+        add("The remote already had these commits.");
     }
     if outcome.is_done() && newer > 0 {
         add(&format!("{} stayed local.", counted(newer, "newer commit")));
     }
     if outcome == Outcome::Unknown {
+        if let Some(other) = elsewhere {
+            add(&format!(
+                "By git's output, the commits went to {other} and not to {}.",
+                target.remote_branch()
+            ));
+        }
         add("The push may have gone through. A refresh shows whether it did.");
     }
     if outcome == Outcome::PushFailed {
@@ -349,15 +366,36 @@ fn result(
 }
 
 /// The last line about this commit and branch: where it is, its flag and its
-/// summary. Its form is `<flag>\t<from>:<to>\t<summary>`.
+/// summary.
 fn own_line<'a>(lines: &[&'a str], target: &PushTarget) -> Option<(usize, &'a str, &'a str)> {
-    let (tip, branch) = (target.tip().as_str(), target.remote_branch());
-    let own = format!("{tip}:refs/heads/{branch}");
+    let own = format!("{BRANCH_REFS}{}", target.remote_branch());
     lines.iter().enumerate().rev().find_map(|(at, line)| {
-        let mut fields = line.splitn(3, '\t');
-        let (flag, refs, summary) = (fields.next()?, fields.next()?, fields.next()?);
-        (refs == own).then_some((at, flag, summary))
+        let (flag, to, summary) = line_about(line, target.tip())?;
+        (to == own).then_some((at, flag, summary))
     })
+}
+
+/// The last other branch, or full name of another ref, that a line says this
+/// commit was sent to.
+fn sent_elsewhere<'a>(lines: &[&'a str], target: &PushTarget) -> Option<&'a str> {
+    let own = format!("{BRANCH_REFS}{}", target.remote_branch());
+    lines.iter().rev().find_map(|line| {
+        let (flag, to, _) = line_about(line, target.tip())?;
+        (to != own && is_sent(flag)).then(|| to.strip_prefix(BRANCH_REFS).unwrap_or(to))
+    })
+}
+
+/// Reads `<flag>\t<from>:<to>\t<summary>` if it is about this commit: its flag,
+/// where the commit went, and its summary.
+fn line_about<'a>(line: &'a str, tip: &CommitId) -> Option<(&'a str, &'a str, &'a str)> {
+    let mut fields = line.splitn(3, '\t');
+    let (flag, refs, summary) = (fields.next()?, fields.next()?, fields.next()?);
+    let to = refs.strip_prefix(tip.as_str())?.strip_prefix(':')?;
+    Some((flag, to, summary))
+}
+
+fn is_sent(flag: &str) -> bool {
+    flag == SENT || SENT_OTHERWISE.contains(&flag)
 }
 
 /// Leave out what git printed around its line at `at`: `To <address>` right
@@ -498,6 +536,8 @@ mod tests {
         );
         let hook_says_no = own("!", "[remote rejected] (declined)");
         let elsewhere = format!("To /x\n \t{id}:refs/heads/heads/main\ta..b\nDone\n");
+        let not_here = format!("*\t{id}:refs/tags/\u{202e}x\t[new tag]\n");
+        let named = "By git's output, the commits went to heads/main and not to main.";
         let hint = "Press r to refresh and see what changed.";
         let unknown = "The push may have gone through. A refresh shows whether it did.";
         let exit = End::Exited;
@@ -507,7 +547,7 @@ mod tests {
                 exit(0),
                 format!("{had}Done\n"),
                 Outcome::AlreadyPushed,
-                vec!["GitHub already had these commits."],
+                vec!["The remote already had these commits."],
             ),
             // What a hook printed first stays, whatever it looks like.
             (
@@ -517,9 +557,9 @@ mod tests {
                 vec!["To do", "Done", "To /x", had.lines().nth(1).unwrap()],
             ),
             (exit(1), behind, Outcome::PushFailed, vec![hint]),
-            (exit(1), first, Outcome::PushFailed, vec![hint]),
+            (exit(1), first.clone(), Outcome::PushFailed, vec![hint]),
             (exit(1), hook_says_no, Outcome::PushFailed, vec![]),
-            (exit(1), sent.clone(), Outcome::PushFailed, vec![]),
+            (exit(1), sent.clone(), Outcome::Unknown, vec![unknown]),
             (exit(1), had.clone(), Outcome::PushFailed, vec![]),
             (
                 exit(128),
@@ -527,12 +567,50 @@ mod tests {
                 Outcome::PushFailed,
                 vec!["git failed with exit code 128."],
             ),
-            // Success, but nothing about the branch that was confirmed.
+            // The commit went to a branch that was not confirmed.
             (
                 exit(0),
-                elsewhere,
+                elsewhere.clone(),
+                Outcome::Unknown,
+                vec![named, unknown],
+            ),
+            (
+                exit(1),
+                format!("{first}{elsewhere}"),
+                Outcome::Unknown,
+                vec![named, unknown],
+            ),
+            // A hook that prints such a line changes nothing about a push that worked.
+            (
+                exit(0),
+                format!("{not_here}{sent}"),
+                Outcome::Pushed(3),
+                vec![not_here.trim_end()],
+            ),
+            (
+                exit(0),
+                format!("{sent}{not_here}"),
+                Outcome::Pushed(3),
+                vec![not_here.trim_end()],
+            ),
+            (
+                exit(0),
+                format!("{had}{not_here}"),
+                Outcome::AlreadyPushed,
+                vec![not_here.trim_end(), "The remote already had these commits."],
+            ),
+            // Refused there, or about another commit.
+            (
+                exit(1),
+                format!("!\t{id}:refs/tags/heads/main\t[rejected]\n"),
                 Outcome::PushFailed,
-                vec!["git did not say what became of this push."],
+                vec![],
+            ),
+            (
+                exit(1),
+                " \tHEAD:refs/heads/x\ta..b\n".to_owned(),
+                Outcome::PushFailed,
+                vec![],
             ),
             (
                 exit(0),

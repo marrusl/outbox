@@ -15,12 +15,14 @@ pub enum Outcome {
     Pushed(usize),
     /// The remote already had the commits.
     AlreadyPushed,
-    /// Git did not report a successful push.
+    /// Git reported no success, and listed nothing as sent. If the connection
+    /// broke before the remote answered, the commits may still have arrived.
     PushFailed,
     /// Nothing was sent: the repo is not as it was confirmed, or could not be
     /// checked.
     Changed,
-    /// The push was stopped, and may have reached the remote.
+    /// The commits may have reached the remote: the push was stopped, git failed
+    /// after it listed them as sent, or it listed them as sent to another branch.
     Unknown,
     /// This many commits were pulled.
     Pulled(usize),

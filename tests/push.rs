@@ -17,6 +17,9 @@ use support::{World, repo_at};
 /// The first git that runs hooks named in a config.
 const HOOKS_IN_CONFIG_SINCE: (u32, u32) = (2, 54);
 
+/// The last line for a push whose end is not known.
+const MAY_HAVE_GONE: &str = "The push may have gone through. A refresh shows whether it did.";
+
 /// A plan for these repos, from what they hold now.
 fn plan_for(w: &World, repos: &[&PathBuf]) -> PushPlan {
     let statuses: Vec<_> = repos.iter().map(|r| read(&w.git(), &repo_at(r))).collect();
@@ -206,7 +209,7 @@ fn a_repo_listed_twice_is_pushed_once() {
     let reports = go(&w, plan_for(&w, &[&r, &r]).confirm());
     let outcomes: Vec<_> = reports.iter().map(|r| r.outcome).collect();
     assert_eq!(outcomes, [Outcome::Pushed(1), Outcome::AlreadyPushed]);
-    assert_eq!(text(&reports[1]), ["GitHub already had these commits."]);
+    assert_eq!(text(&reports[1]), ["The remote already had these commits."]);
 }
 
 #[test]
@@ -250,26 +253,65 @@ fn a_hook_cannot_pass_a_failed_push_off_as_done() {
     let r = w.repo("api");
     let before = w.remote_tip("api", "main");
     w.commit(&r, "two");
-    let fake = r#"read -r ref id rest; printf ' \t%s:refs/heads/main\ta..b\nDone\n' "$id"; exit "#;
-    w.hook(&r, "pre-push", &format!("{fake}1"));
+    let print = r#"read -r ref id rest; printf '%s\t%s:refs/heads/main\ta..b\nDone\n' "$1" "$id""#;
+    let hook = |flag: &str, code: u8| {
+        w.hook(
+            &r,
+            "pre-push",
+            &format!("set -- '{flag}'\n{print}\nexit {code}"),
+        );
+    };
+    // Nothing was sent. But git prints the same when it was, and then fails
+    // over something else, so the answer is that it is not known.
+    hook(" ", 1);
     let reports = go(&w, plan_for(&w, &[&r]).confirm());
-    assert_eq!(reports[0].outcome, Outcome::PushFailed);
+    assert_eq!(reports[0].outcome, Outcome::Unknown);
     let seen = text(&reports[0]);
-    // The hook did reach git's standard output.
-    assert!(seen.iter().any(|line| line.contains("a..b")), "{seen:?}");
+    assert!(seen[0].ends_with(":refs/heads/main a..b"), "{seen:?}");
+    assert_eq!(seen.last(), Some(&MAY_HAVE_GONE));
     assert_eq!(w.remote_tip("api", "main"), before);
 
-    w.hook(
-        &r,
-        "pre-push",
-        &format!("{fake}0").replace(r"' \t", r"'!\t"),
-    );
+    hook("!", 0);
     let reports = go(&w, plan_for(&w, &[&r]).confirm());
     assert_eq!(reports[0].outcome, Outcome::Pushed(1));
     assert!(
         text(&reports[0])[0].starts_with('!'),
         "the hook printed nothing"
     );
+}
+
+#[test]
+fn a_push_that_arrived_before_git_failed_is_unknown() {
+    let w = World::new();
+    let r = w.repo("api");
+    let two = w.commit(&r, "two");
+    // Refuses to move `origin/main`, which git does once the remote has it all.
+    w.hook(&r, "reference-transaction", "exit 1");
+    let reports = go(&w, plan_for(&w, &[&r]).confirm());
+    assert_eq!(w.remote_tip("api", "main"), two.as_str());
+    assert_eq!(reports[0].outcome, Outcome::Unknown);
+    let seen = text(&reports[0]);
+    assert!(seen.iter().any(|line| line.contains("aborted")), "{seen:?}");
+    assert_eq!(seen.last(), Some(&MAY_HAVE_GONE));
+}
+
+#[test]
+fn a_push_to_another_branch_is_unknown_and_named() {
+    let w = World::new();
+    let r = w.repo("api");
+    let two = w.commit(&r, "two");
+    // Git takes `heads/main` for this one once `main` itself is gone.
+    let remote = w.path().join("remotes/example/api.git");
+    w.sh(&remote, &["update-ref", "refs/heads/heads/main", "main"]);
+    w.sh(&remote, &["update-ref", "-d", "refs/heads/main"]);
+    let reports = go(&w, plan_for(&w, &[&r]).confirm());
+    assert_eq!(w.remote_tip("api", "heads/main"), two.as_str());
+    assert_eq!(reports[0].outcome, Outcome::Unknown);
+    let seen = text(&reports[0]);
+    let line = format!("{}:refs/heads/heads/main", two.as_str());
+    assert!(seen.iter().any(|seen| seen.contains(&line)), "{seen:?}");
+    let named = "By git's output, the commits went to heads/main and not to main.";
+    assert_eq!(seen[seen.len() - 2..], [named, MAY_HAVE_GONE]);
 }
 
 #[test]
