@@ -2610,7 +2610,7 @@ pub(super) mod tests {
             assert!(a.output_open);
             press(&mut a, "Esc");
             assert!(!a.output_open && state(&a, "a").is_empty());
-            assert_eq!(selected(&a), left); // the next Esc clears it
+            assert_eq!(selected(&a), left); // the next Esc clears it, or quits
             assert_eq!(press(&mut a, "Esc").is_empty(), stays);
             assert!(selected(&a).is_empty());
         }

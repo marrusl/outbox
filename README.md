@@ -81,7 +81,7 @@ that opens after it fetches.
                                                     | f5ac4ff add health check
 
 1 selected: 1 commit to push.
-space select | a all | p pull | P push | enter commits | esc clear | ? help
+space select | a all | p pull | P push | enter commits | esc clear | o GitHub | ? help
 ```
 
 The left side is the same table that `outbox status` prints, explained under
