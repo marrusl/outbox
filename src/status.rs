@@ -611,6 +611,8 @@ impl Reader<'_> {
             LOG_FORMAT,
         ];
         args.extend(range);
+        // Without this, git refuses a commit id that is also a file's name.
+        args.push("--");
         parse_log(&self.output(&args)?).ok_or_else(|| ReadError::unexpected("log"))
     }
 

@@ -735,3 +735,24 @@ fn a_push_address_written_another_way_is_trusted_only_on_github() {
         assert!(s.pull.is_ok(), "{fetch} {push}");
     }
 }
+
+#[test]
+fn a_file_named_like_a_commit_is_not_mistaken_for_it() {
+    let w = World::new();
+    let r = w.repo("api");
+    let one = w.sh(&r, &["rev-parse", "HEAD"]);
+    std::fs::write(r.join(&one), "").unwrap();
+    let s = see(&w, &r);
+    assert_eq!((s.state().as_str(), s.recent.len()), ("1 changed", 1));
+
+    // The same for a range, and for the list that has no destination.
+    let two = w.commit(&r, "two");
+    let two = two.as_str();
+    std::fs::write(r.join(format!("{one}..{two}")), "").unwrap();
+    std::fs::write(r.join(two), "").unwrap();
+    let s = see(&w, &r);
+    assert_eq!((counts(&s), s.push.is_ok()), ((1, 0), true));
+    w.sh(&r, &["checkout", "-q", "--detach"]);
+    let s = see(&w, &r);
+    assert_eq!((counts(&s), s.state().as_str()), ((1, 0), "detached"));
+}
