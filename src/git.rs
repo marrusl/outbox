@@ -130,10 +130,10 @@ pub struct Stop {
     /// A `StopLevel` as a number. It only ever goes up.
     level: Arc<AtomicU8>,
     eager: bool,
-    /// What a signal ends the program with, once the git work is over. Every
+    /// Whether the git work is over, so that any signal ends the program. Every
     /// git with this stop holds it for reading until it has ended, so it cannot
     /// be set while one runs, and no git starts once it is set.
-    exit_code: Arc<RwLock<Option<u8>>>,
+    over: Arc<RwLock<bool>>,
 }
 
 impl Stop {
@@ -172,60 +172,66 @@ impl Stop {
         Stop {
             level: Arc::clone(&self.level),
             eager: true,
-            exit_code: Arc::clone(&self.exit_code),
+            over: Arc::clone(&self.over),
         }
     }
 
     /// Says that the git work is over and only printing is left. From now on a
-    /// signal that `listen` hears ends the program at once, with this code,
-    /// even while a write waits for its reader.
+    /// signal that `listen` hears ends the program at once, even while a write
+    /// waits for its reader.
     ///
     /// Waits for any git with this stop to end, and none starts afterwards. Look
     /// at the level after this call, not before: a signal is then either seen
     /// there or ends the program.
-    pub fn exit_on_signal(&self, code: u8) {
+    pub fn exit_on_signal(&self) {
         // By trying, not by waiting in line: the listening thread and new gits
         // would then wait behind this, and a second Ctrl+C would go unheard.
-        let mut exit_code = loop {
-            match self.exit_code.try_write() {
+        let mut over = loop {
+            match self.over.try_write() {
                 Ok(guard) => break guard,
                 Err(TryLockError::Poisoned(error)) => break error.into_inner(),
                 Err(TryLockError::WouldBlock) => thread::sleep(POLL),
             }
         };
-        *exit_code = Some(code);
+        *over = true;
     }
 
     /// Permission to run a git, held for as long as it runs. None once the git
     /// work is over.
-    fn git_may_run(&self) -> Option<RwLockReadGuard<'_, Option<u8>>> {
-        // It is locked for writing only while the code is being set.
-        let guard = match self.exit_code.try_read() {
+    fn git_may_run(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        // It is locked for writing only while it is being set, or while a signal
+        // ends the program.
+        let guard = match self.over.try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        guard.is_none().then_some(guard)
+        (!*guard).then_some(guard)
     }
 
     /// Ctrl+C calls `request()`; TERM and HUP call `now()`. After
-    /// `exit_on_signal`, each of them ends the program.
-    pub fn listen(&self) -> std::io::Result<()> {
+    /// `exit_on_signal`, each of them ends the program with this code. So does
+    /// one that comes when the level is `Now` already, unless a git runs, which
+    /// has to be ended first.
+    pub fn listen(&self, code: u8) -> std::io::Result<()> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
         let stop = self.clone();
         thread::Builder::new().spawn(move || {
             for signal in signals.forever() {
+                let repeated = stop.level() == StopLevel::Now;
                 if signal == SIGINT {
                     stop.request();
                 } else {
                     stop.now();
                 }
                 // After the level is set, which `exit_on_signal` relies on.
-                let code = *stop
-                    .exit_code
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(code) = code {
+                let over = *stop.over.read().unwrap_or_else(PoisonError::into_inner);
+                // Only when repeated, because a git that wants to start would
+                // take the lock for the end of the work.
+                let idle = repeated.then(|| stop.over.try_write());
+                // Held until the program is gone, so that no git starts.
+                let idle = idle.filter(|lock| !matches!(lock, Err(TryLockError::WouldBlock)));
+                if over || idle.is_some() {
                     // Without the usual cleanup, which could wait for the very
                     // write that is stuck.
                     signal_hook::low_level::exit(code.into());
@@ -736,7 +742,7 @@ mod tests {
             assert!(!running.is_finished(), "never started");
             thread::sleep(POLL);
         }
-        stop.exit_on_signal(0);
+        stop.exit_on_signal();
         assert!(ended.exists(), "did not wait for the git that ran");
         assert!(running.join().unwrap().unwrap().ok());
         let late = git.run(dir.path(), &["init", "-q", "made"], None).unwrap();

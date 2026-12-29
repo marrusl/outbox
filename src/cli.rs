@@ -157,16 +157,18 @@ fn print(out: &mut dyn Write, text: &str, code: u8) -> u8 {
 /// Call it once the folder search is done. Until then Ctrl+C has to end the
 /// program the normal way, because nothing else can end a search that hangs on
 /// a network folder.
-fn stoppable_git() -> io::Result<(Stop, Git)> {
+///
+/// `code` is what the program exits with when a signal ends it.
+fn stoppable_git(code: u8) -> io::Result<(Stop, Git)> {
     let stop = Stop::default();
-    stop.listen()?;
+    stop.listen(code)?;
     let git = Git::default().ending_with(&stop.eager());
     Ok((stop, git))
 }
 
 /// `stoppable_git`, or the exit code once the person knows why there is none.
 fn stoppable_git_or_code() -> Result<(Stop, Git), u8> {
-    stoppable_git().map_err(|error| {
+    stoppable_git(INTERRUPTED).map_err(|error| {
         complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
         INCOMPLETE
     })
@@ -198,11 +200,11 @@ fn greeting(source: &Source, explicit: bool) -> String {
         Err(_) => return SETUP_PROBLEM.to_owned(),
     };
     let repos = discover(&config);
-    let Ok((stop, git)) = stoppable_git() else {
+    let Ok((stop, git)) = stoppable_git(DONE) else {
         return SETUP_PROBLEM.to_owned();
     };
     let statuses = read_all(&git, &repos);
-    stop.exit_on_signal(DONE);
+    stop.exit_on_signal();
     if git.stopped() {
         return String::new();
     }
@@ -233,7 +235,7 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
     } else {
         read_all(&git, &repos)
     };
-    stop.exit_on_signal(INTERRUPTED);
+    stop.exit_on_signal();
     if git.stopped() {
         return INTERRUPTED;
     }
@@ -278,7 +280,7 @@ fn pull(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
     }
     let nothing = jobs.is_empty();
     if nothing {
-        stop.exit_on_signal(INTERRUPTED);
+        stop.exit_on_signal();
         skips.insert_str(0, "Nothing to pull.\n");
     }
     // A read that was cut short looks like a repo to skip.
@@ -322,7 +324,7 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
     // list may be out of date.
     let remarks = statuses.iter().filter_map(problem).chain(plan.notes());
     if plan.is_empty() {
-        stop.exit_on_signal(INTERRUPTED);
+        stop.exit_on_signal();
         if git.stopped() {
             return INTERRUPTED;
         }
@@ -338,7 +340,7 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
         let jobs = plan.confirm().into_iter().map(Job::Push).collect();
         return run_jobs(jobs, &stop, code, out);
     }
-    stop.exit_on_signal(INTERRUPTED);
+    stop.exit_on_signal();
     // Without a newline typed, the cursor is still behind the question.
     let start = match &answer {
         Ok(typed) if typed.ends_with(b"\n") => "",
@@ -462,7 +464,7 @@ fn run_jobs(jobs: Vec<Job>, stop: &Stop, mut code: u8, out: &mut dyn Write) -> u
         *counts.entry(in_total(&report.outcome)).or_default() += 1;
         code = print(out, &told(&report), code);
     });
-    stop.exit_on_signal(INTERRUPTED);
+    stop.exit_on_signal();
     let stopped = stop.level() != StopLevel::Run;
     let code = print(out, &total(&counts), code);
     if stopped { INTERRUPTED } else { code }

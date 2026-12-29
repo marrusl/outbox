@@ -354,11 +354,16 @@ fn an_interrupt_ends_the_fetch_before_the_question() {
 /// Two repos whose first push waits in a hook that leaves its process id in the
 /// file returned, for this many seconds. The person has said yes.
 fn mid_push(w: &World, seconds: u32) -> (Term, PathBuf) {
+    mid_push_with(w, &format!("exec sleep {seconds}"))
+}
+
+/// `mid_push`, with another way to wait.
+fn mid_push_with(w: &World, wait: &str) -> (Term, PathBuf) {
     let r = w.repo("api");
     w.commit(&r, "two");
     w.commit(&w.repo("website"), "two");
     let mark = w.path().join("pushing");
-    let wait = format!("echo $$ >{}; exec sleep {seconds}", mark.display());
+    let wait = format!("echo $$ >{}; {wait}", mark.display());
     w.hook(&r, "pre-push", &wait);
     let mut t = start(w, &["push"]);
     t.wait_for("[y/N] ");
@@ -398,6 +403,21 @@ fn two_interrupts_end_the_push_under_way() {
     );
     until("the push is over", || gone(&mark));
     assert!(!pushed(&w, "api") && !pushed(&w, "website"));
+}
+
+#[test]
+fn more_interrupts_do_not_leave_git_behind() {
+    let w = World::new();
+    // Ends only when it is killed, 2 seconds after the second interrupt.
+    let (mut t, mark) = mid_push_with(&w, "trap '' TERM; exec sleep 60");
+    for _ in 0..5 {
+        t.send("\x03");
+        thread::sleep(SETTLE);
+    }
+    assert_eq!(t.exit_code(), 130);
+    assert!(gone(&mark));
+    let end = "1 unknown, 1 not started.\r\n";
+    assert!(t.raw().ends_with(end), "{}", t.raw());
 }
 
 #[test]

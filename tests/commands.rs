@@ -385,11 +385,16 @@ fn full_socket() -> (UnixStream, Stdio) {
     (reader, std::os::fd::OwnedFd::from(writer).into())
 }
 
+/// Send it a signal, such as `-INT`.
+fn signal(child: &Child, name: &str) {
+    let pid = child.id().to_string();
+    let kill = Command::new("kill").args([name, &pid]).status();
+    assert!(kill.unwrap().success());
+}
+
 /// Interrupt it once. Its exit code, or None if it had to be killed.
 fn code_after_interrupt(mut child: Child) -> Option<i32> {
-    let pid = child.id().to_string();
-    let kill = Command::new("kill").args(["-INT", &pid]).status();
-    assert!(kill.unwrap().success());
+    signal(&child, "-INT");
     let interrupted = Instant::now();
     while child.try_wait().unwrap().is_none() && interrupted.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(10));
@@ -427,6 +432,63 @@ fn one_interrupt_ends_a_blocked_write() {
         );
         assert_eq!(code_after_interrupt(child), Some(want), "{command}");
     }
+}
+
+#[test]
+fn an_interrupt_after_a_full_stop_ends_blocked_output_between_jobs() {
+    let w = World::new();
+    let marks = ["api", "website"].map(|name| {
+        let r = w.repo(name);
+        let mark = w.path().join(name);
+        let marked = format!("echo >{}; git-upload-pack", mark.display());
+        w.sh(&r, &["config", "remote.origin.uploadpack", &marked]);
+        mark
+    });
+    let c = w.config("roots = [\"{w}/work\"]");
+    for before in [&["-INT", "-INT"][..], &["-TERM"], &["-HUP"]] {
+        let (_reader, full) = full_socket();
+        let mut child = w
+            .command(&["pull", "--config", c.to_str().unwrap()])
+            .stdout(full)
+            .spawn()
+            .unwrap();
+        // The pause lets it get from the fetch to the write.
+        wait_for(&marks[0]);
+        thread::sleep(Duration::from_secs(1));
+        std::fs::remove_file(&marks[0]).unwrap();
+        for name in before {
+            signal(&child, name);
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(child.try_wait().unwrap().is_none(), "{before:?}");
+        assert_eq!(code_after_interrupt(child), Some(130), "{before:?}");
+        assert!(!marks[1].exists(), "started another: {before:?}");
+    }
+}
+
+#[test]
+fn any_number_of_interrupts_leaves_summary_at_zero() {
+    let w = World::new();
+    let r = w.repo("api");
+    let mark = w.path().join("stalled");
+    w.hook(&r, "stall", &format!("echo >{}; sleep 60", mark.display()));
+    let hook = r.join(".git/hooks/stall");
+    w.sh(&r, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    let c = w.config("roots = [\"{w}/work\"]");
+    let mut child = w
+        .command(&["summary", "--config", c.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    wait_for(&mark);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        signal(&child, "-INT");
+    };
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]
