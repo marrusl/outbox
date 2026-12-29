@@ -140,13 +140,18 @@ fn print(out: &mut dyn Write, text: &str, code: u8) -> u8 {
 
 /// `Git` for a command that only reads or fetches: the first Ctrl+C ends it.
 ///
+/// Before it prints anything, the command calls `exit_on_signal` on the stop
+/// that comes with it, and then checks `stopped`. Otherwise Ctrl+C could not
+/// end a write that waits for its reader.
+///
 /// Call it once the folder search is done. Until then Ctrl+C has to end the
 /// program the normal way, because nothing else can end a search that hangs on
 /// a network folder.
-fn stoppable_git() -> io::Result<Git> {
+fn stoppable_git() -> io::Result<(Stop, Git)> {
     let stop = Stop::default();
     stop.listen()?;
-    Ok(Git::default().ending_with(&stop.eager()))
+    let git = Git::default().ending_with(&stop.eager());
+    Ok((stop, git))
 }
 
 /// `outbox summary`. It runs in shell greetings, so nothing makes it fail.
@@ -167,10 +172,11 @@ fn greeting(source: &Source, explicit: bool) -> String {
         Err(_) => return SETUP_PROBLEM.to_owned(),
     };
     let repos = discover(&config);
-    let Ok(git) = stoppable_git() else {
+    let Ok((stop, git)) = stoppable_git() else {
         return SETUP_PROBLEM.to_owned();
     };
     let statuses = read_all(&git, &repos);
+    stop.exit_on_signal(DONE);
     if git.stopped() {
         return String::new();
     }
@@ -195,8 +201,8 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
         }
     };
     let repos = discover(&config);
-    let git = match stoppable_git() {
-        Ok(git) => git,
+    let (stop, git) = match stoppable_git() {
+        Ok(both) => both,
         Err(error) => {
             complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
             return INCOMPLETE;
@@ -207,6 +213,7 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
     } else {
         read_all(&git, &repos)
     };
+    stop.exit_on_signal(INTERRUPTED);
     if git.stopped() {
         return INTERRUPTED;
     }

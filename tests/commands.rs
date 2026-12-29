@@ -3,10 +3,10 @@
 
 mod support;
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -371,6 +371,82 @@ fn a_shared_name_without_a_verb_lists_its_matches() {
         (code(&out), text(&out).as_str(), errors(&out).as_str()),
         (2, "", want)
     );
+}
+
+/// A socket that nobody reads and that takes no more, so a write to it waits.
+/// The first end has to be kept, or the write would fail instead.
+fn full_socket() -> (UnixStream, Stdio) {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    for size in [1024, 1] {
+        while std::io::Write::write(&mut &writer, &vec![0; size]).is_ok() {}
+    }
+    writer.set_nonblocking(false).unwrap();
+    (reader, std::os::fd::OwnedFd::from(writer).into())
+}
+
+/// Interrupt it once. Its exit code, or None if it had to be killed.
+fn code_after_interrupt(mut child: Child) -> Option<i32> {
+    let pid = child.id().to_string();
+    let kill = Command::new("kill").args(["-INT", &pid]).status();
+    assert!(kill.unwrap().success());
+    let interrupted = Instant::now();
+    while child.try_wait().unwrap().is_none() && interrupted.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Does nothing if it has ended.
+    child.kill().unwrap();
+    child.wait().unwrap().code()
+}
+
+#[test]
+fn one_interrupt_ends_a_blocked_write() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let mark = w.path().join("reading");
+    w.hook(&r, "mark", &format!("echo >{}; exit 1", mark.display()));
+    let hook = r.join(".git/hooks/mark");
+    w.sh(&r, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    std::fs::remove_file(&mark).ok();
+    let c = w.config("roots = [\"{w}/work\"]");
+    for (command, want) in [("status", 130), ("summary", 0)] {
+        let (_reader, full) = full_socket();
+        let mut child = w
+            .command(&[command, "--config", c.to_str().unwrap()])
+            .stdout(full)
+            .spawn()
+            .unwrap();
+        // It listens for signals by now. The pause lets it get to the write.
+        wait_for(&mark);
+        thread::sleep(Duration::from_secs(1));
+        std::fs::remove_file(&mark).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{command} did not wait"
+        );
+        assert_eq!(code_after_interrupt(child), Some(want), "{command}");
+    }
+}
+
+#[test]
+fn one_interrupt_ends_a_blocked_error_message() {
+    let w = World::new();
+    let r = w.repo("api");
+    std::fs::write(r.join(".git/HEAD"), "nonsense").unwrap();
+    let c = w.config("roots = [\"{w}/work\"]");
+    let (_reader, full) = full_socket();
+    let mut child = w
+        .command(&["status", "--config", c.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(full)
+        .spawn()
+        .unwrap();
+    // Once the whole table is here, only the reason is left to print.
+    let table = BufReader::new(child.stdout.take().unwrap());
+    let row = table.lines().nth(1).unwrap().unwrap();
+    assert!(row.ends_with("read failed"), "{row}");
+    assert_eq!(code_after_interrupt(child), Some(130));
 }
 
 /// The same command, started with the default action for SIGINT. A test run in

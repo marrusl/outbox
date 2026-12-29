@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, TryLockError,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -128,6 +130,10 @@ pub struct Stop {
     /// A `StopLevel` as a number. It only ever goes up.
     level: Arc<AtomicU8>,
     eager: bool,
+    /// What a signal ends the program with, once the git work is over. Every
+    /// git with this stop holds it for reading until it has ended, so it cannot
+    /// be set while one runs, and no git starts once it is set.
+    exit_code: Arc<RwLock<Option<u8>>>,
 }
 
 impl Stop {
@@ -166,10 +172,44 @@ impl Stop {
         Stop {
             level: Arc::clone(&self.level),
             eager: true,
+            exit_code: Arc::clone(&self.exit_code),
         }
     }
 
-    /// Ctrl+C calls `request()`; TERM and HUP call `now()`.
+    /// Says that the git work is over and only printing is left. From now on a
+    /// signal that `listen` hears ends the program at once, with this code,
+    /// even while a write waits for its reader.
+    ///
+    /// Waits for any git with this stop to end, and none starts afterwards. Look
+    /// at the level after this call, not before: a signal is then either seen
+    /// there or ends the program.
+    pub fn exit_on_signal(&self, code: u8) {
+        // By trying, not by waiting in line: the listening thread and new gits
+        // would then wait behind this, and a second Ctrl+C would go unheard.
+        let mut exit_code = loop {
+            match self.exit_code.try_write() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => thread::sleep(POLL),
+            }
+        };
+        *exit_code = Some(code);
+    }
+
+    /// Permission to run a git, held for as long as it runs. None once the git
+    /// work is over.
+    fn git_may_run(&self) -> Option<RwLockReadGuard<'_, Option<u8>>> {
+        // It is locked for writing only while the code is being set.
+        let guard = match self.exit_code.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        guard.is_none().then_some(guard)
+    }
+
+    /// Ctrl+C calls `request()`; TERM and HUP call `now()`. After
+    /// `exit_on_signal`, each of them ends the program.
     pub fn listen(&self) -> std::io::Result<()> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
         let stop = self.clone();
@@ -179,6 +219,16 @@ impl Stop {
                     stop.request();
                 } else {
                     stop.now();
+                }
+                // After the level is set, which `exit_on_signal` relies on.
+                let code = *stop
+                    .exit_code
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(code) = code {
+                    // Without the usual cleanup, which could wait for the very
+                    // write that is stuck.
+                    signal_hook::low_level::exit(code.into());
                 }
             }
         })?;
@@ -296,6 +346,12 @@ impl Git {
         }
         let started = Instant::now();
         let program = self.program(limit);
+        // Until this returns, which is after git has ended, no signal can end
+        // the program from the listening thread.
+        let permits: Option<Vec<_>> = self.stops.iter().map(Stop::git_may_run).collect();
+        let Some(_permits) = permits else {
+            return Ok(GitOutput::never_started(End::Stopped));
+        };
         let mut command = self.command(&program, dir, args)?;
         let mut child = {
             let _starting = match self.wait_to_start(started, limit) {
@@ -658,6 +714,33 @@ mod tests {
             assert_eq!(out.unwrap().end, expected);
         }
         drop(starting);
+        assert!(!dir.path().join("made").exists());
+    }
+
+    #[test]
+    fn no_git_runs_once_a_signal_may_end_the_program() {
+        let (dir, git) = reader_with("none");
+        let stop = Stop::default();
+        // Two views of one stop, as a batch can have.
+        let git = git.ending_with(&stop).ending_with(&stop.eager());
+        let (started, ended) = (dir.path().join("started"), dir.path().join("ended"));
+        let script = format!(
+            "alias.slow=!echo >'{}'; sleep 0.5; echo >'{}'",
+            started.display(),
+            ended.display()
+        );
+        let path = dir.path().to_owned();
+        let slow = git.clone();
+        let running = thread::spawn(move || slow.run(&path, &["-c", &script, "slow"], None));
+        while !started.exists() {
+            assert!(!running.is_finished(), "never started");
+            thread::sleep(POLL);
+        }
+        stop.exit_on_signal(0);
+        assert!(ended.exists(), "did not wait for the git that ran");
+        assert!(running.join().unwrap().unwrap().ok());
+        let late = git.run(dir.path(), &["init", "-q", "made"], None).unwrap();
+        assert_eq!(late.end, End::Stopped);
         assert!(!dir.path().join("made").exists());
     }
 
