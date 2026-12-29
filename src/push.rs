@@ -1,0 +1,573 @@
+//! What a push sends: the plan a person confirms, and the push itself.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Error;
+use std::path::PathBuf;
+
+use crate::batch::Outcome;
+use crate::discover::Repo;
+use crate::git::{CommitId, End, Git, GitOutput};
+use crate::status::{self, Block, Commit, PushTarget, READ_LIMIT, RepoStatus};
+use crate::text::{Clean, width};
+
+/// What `git merge-base --is-ancestor` exits with when it is not one.
+const NOT_AN_ANCESTOR: i32 = 1;
+/// How git marks a branch in `--porcelain` output: sent, already there, refused.
+const SENT: &str = " ";
+const UP_TO_DATE: &str = "=";
+const REFUSED: &str = "!";
+/// Why git refuses when the remote has commits this repo lacks.
+const REMOTE_MOVED_ON: [&str; 2] = ["fetch first", "non-fast-forward"];
+/// Between the columns of a heading.
+const GAP: &str = "   ";
+
+/// Commit ids already shown, by repo path.
+pub type Shown = HashMap<PathBuf, HashSet<CommitId>>;
+
+/// One repo in a plan.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanEntry {
+    target: PushTarget,
+    commits: Vec<Commit>,
+    new: HashSet<CommitId>,
+}
+
+/// What a confirmation shows. Holds only repos that may push and have commits to push.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PushPlan {
+    entries: Vec<PlanEntry>,
+    skipped: Vec<(Clean, &'static str)>,
+}
+
+impl PushPlan {
+    /// `shown` marks commits the table had not listed; None marks nothing.
+    pub fn new(statuses: &[RepoStatus], shown: Option<&Shown>) -> Self {
+        let mut plan = Self {
+            entries: Vec::new(),
+            skipped: Vec::new(),
+        };
+        for status in statuses {
+            let commits = &status.unpushed;
+            match &status.push {
+                Ok(target) if !commits.is_empty() => plan.entries.push(PlanEntry {
+                    target: target.clone(),
+                    commits: commits.clone(),
+                    new: shown.map_or_else(HashSet::new, |shown| {
+                        let listed = shown.get(&status.repo.path);
+                        let ids = commits.iter().map(|commit| &commit.id);
+                        ids.filter(|id| !listed.is_some_and(|listed| listed.contains(id)))
+                            .cloned()
+                            .collect()
+                    }),
+                }),
+                Ok(_) => {}
+                // These two hold no commits to count, so they are always named.
+                Err(block @ (Block::NotFound | Block::ReadFailed(_))) => {
+                    plan.skipped.push((status.repo.label.clone(), block.word()));
+                }
+                Err(block) if !commits.is_empty() => {
+                    plan.skipped.push((status.repo.label.clone(), block.word()));
+                }
+                Err(_) => {}
+            }
+        }
+        plan
+    }
+
+    /// Whether there is nothing to push.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether a blocked repo was left out.
+    pub fn has_skipped(&self) -> bool {
+        !self.skipped.is_empty()
+    }
+
+    /// "Push 71 commits from 3 repos?"
+    pub fn question(&self) -> String {
+        let commits = self.entries.iter().map(|entry| entry.commits.len()).sum();
+        let repos = self.entries.len();
+        format!(
+            "Push {} from {}?",
+            counted(commits, "commit"),
+            counted(repos, "repo")
+        )
+    }
+
+    /// New commits, skipped repos and tags left out, one line each, in that order.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let new = self.entries.iter().map(|entry| entry.new.len()).sum();
+        if new > 0 {
+            let commits = counted(new, "new commit");
+            notes.push(format!("{commits} since the table was drawn"));
+        }
+        for (label, why) in &self.skipped {
+            notes.push(format!("Skipping {label}: {why}"));
+        }
+        let commits = self.entries.iter().flat_map(|entry| &entry.commits);
+        let tags: Vec<_> = commits
+            .flat_map(|commit| &commit.tags)
+            .map(Clean::as_str)
+            .collect();
+        if !tags.is_empty() {
+            notes.push(format!("Tags not included: {}", tags.join(", ")));
+        }
+        notes
+    }
+
+    /// One heading per repo, then its commits.
+    pub fn body(&self) -> Vec<String> {
+        let headings: Vec<_> = self.entries.iter().map(PlanEntry::heading).collect();
+        let widest = |column: usize| {
+            let widths = headings.iter().map(|heading| width(&heading[column]));
+            widths.max().unwrap_or_default()
+        };
+        let widths = [widest(0), widest(1), widest(2)];
+        let mut lines = Vec::new();
+        for (entry, heading) in self.entries.iter().zip(&headings) {
+            // By display width, which the padding of `format!` does not know.
+            let pad = |column: usize| " ".repeat(widths[column] - width(&heading[column]));
+            let [label, route, count] = heading;
+            lines.push(format!(
+                "{label}{}{GAP}{route}{}{GAP}{}{count} {}",
+                pad(0),
+                pad(1),
+                pad(2),
+                plural(entry.commits.len(), "commit")
+            ));
+            for commit in &entry.commits {
+                let mark = if entry.new.contains(&commit.id) {
+                    '+'
+                } else {
+                    ' '
+                };
+                lines.push(format!("{mark} {} {}", commit.id.short(), commit.subject));
+            }
+        }
+        lines
+    }
+
+    /// Call only when the person has said yes to what `question`, `notes` and
+    /// `body` showed.
+    pub fn confirm(self) -> Vec<ConfirmedPush> {
+        let entries = self.entries.into_iter();
+        entries
+            .map(|entry| ConfirmedPush {
+                target: entry.target,
+                count: entry.commits.len(),
+            })
+            .collect()
+    }
+}
+
+impl PlanEntry {
+    /// Which repo, from where to where, and how many commits.
+    fn heading(&self) -> [String; 3] {
+        let target = &self.target;
+        [
+            target.repo().label.to_string(),
+            format!(
+                "{} -> {} {}",
+                Clean::new(target.branch()),
+                target.address().label(),
+                Clean::new(target.remote_branch())
+            ),
+            self.commits.len().to_string(),
+        ]
+    }
+}
+
+/// "1 commit", "2 commits".
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {}", plural(count, what))
+}
+
+fn plural(count: usize, what: &str) -> String {
+    let ending = if count == 1 { "" } else { "s" };
+    format!("{what}{ending}")
+}
+
+/// A push the person has confirmed. Nothing else can be pushed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfirmedPush {
+    target: PushTarget,
+    count: usize,
+}
+
+impl ConfirmedPush {
+    /// The repo to push.
+    pub fn repo(&self) -> &Repo {
+        self.target.repo()
+    }
+}
+
+/// Push it, if the repo is still as it was confirmed. Also returns what to show
+/// about it: what git and its hooks printed, and what is worth adding.
+///
+/// It sends the confirmed commit and what that builds on, whatever the branch
+/// has by now. There is no time limit, because a hook may run for minutes.
+pub fn push(git: &Git, confirmed: &ConfirmedPush) -> (Outcome, Vec<Clean>) {
+    let target = &confirmed.target;
+    let checked = newer_commits(git, target);
+    // First, because a check that was cut short looks like a change.
+    if git.stopped() {
+        return (Outcome::NotStarted, Vec::new());
+    }
+    let newer = match checked {
+        Ok(newer) => newer,
+        Err(why) => return (Outcome::Changed, why),
+    };
+    let refspec = refspec(target);
+    let out = git.run(&target.repo().path, &push_args(target, &refspec), None);
+    result(confirmed, newer, out)
+}
+
+/// Check that the push still goes where it was confirmed and that its commit is
+/// still on the branch. Returns how many commits the branch has beyond it, or
+/// why there must be no push.
+fn newer_commits(git: &Git, target: &PushTarget) -> Result<usize, Vec<Clean>> {
+    let changed = || vec![Clean::new("changed since you confirmed")];
+    let now = match status::read(git, target.repo()).push {
+        Ok(now) if now.same_destination(target) => now,
+        Err(Block::ReadFailed(lines)) => return Err(not_checked(lines)),
+        _ => return Err(changed()),
+    };
+    let (confirmed, tip) = (target.tip().as_str(), now.tip().as_str());
+    // As in `read`, or a replaced commit could pass for one on the branch.
+    let git = status::for_reading(git);
+    let run = |args: &[&str]| {
+        git.run(&target.repo().path, args, Some(READ_LIMIT))
+            .map_err(|error| not_checked(vec![could_not_run(&error)]))
+    };
+    let ancestor = run(&["merge-base", "--is-ancestor", confirmed, tip])?;
+    if ancestor.end == End::Exited(NOT_AN_ANCESTOR) {
+        return Err(changed());
+    }
+    if !ancestor.ok() {
+        return Err(not_checked(Clean::lines(&ancestor.stderr)));
+    }
+    let range = format!("{confirmed}..{tip}");
+    let count = run(&["rev-list", "--count", &range, "--"])?;
+    let number = String::from_utf8_lossy(&count.stdout).trim().parse();
+    match number {
+        Ok(number) if count.ok() => Ok(number),
+        _ => Err(not_checked(Clean::lines(&count.stderr))),
+    }
+}
+
+/// Why there was no push: the repo could not be checked, for this reason.
+fn not_checked(reason: Vec<Clean>) -> Vec<Clean> {
+    let heading = Clean::new("Not pushed, because it could not be checked:");
+    [heading].into_iter().chain(reason).collect()
+}
+
+fn could_not_run(error: &Error) -> Clean {
+    Clean::new(&format!("Could not run git: {error}"))
+}
+
+/// One commit id to one branch. `heads/` and not `refs/heads/`, so that git
+/// refuses if the branch is gone from the remote, and does not make it again.
+fn refspec(target: &PushTarget) -> String {
+    let (tip, branch) = (target.tip().as_str(), target.remote_branch());
+    format!("{tip}:heads/{branch}")
+}
+
+/// The arguments that push this.
+///
+/// Neither of the last two can be taken for an option. `read` never gives a
+/// remote whose name begins with `-`, because `git remote get-url` refuses it,
+/// and `refspec` begins with a commit id.
+fn push_args<'a>(target: &'a PushTarget, refspec: &'a str) -> [&'a str; 6] {
+    [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        target.remote(),
+        refspec,
+    ]
+}
+
+/// What became of the push, and what to show about it.
+///
+/// A hook can print anything, git's own lines included. So a push counts as
+/// done only if git also ended with success, and the line that counts is the
+/// last one for this commit and branch: git prints its own after the hook ran.
+fn result(
+    confirmed: &ConfirmedPush,
+    newer: usize,
+    out: std::io::Result<GitOutput>,
+) -> (Outcome, Vec<Clean>) {
+    let out = match out {
+        Ok(out) => out,
+        Err(error) => return (Outcome::PushFailed, vec![could_not_run(&error)]),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines: Vec<_> = stdout.lines().collect();
+    let own = own_line(&lines, &confirmed.target);
+    let (flag, summary) = own.map_or(("", ""), |(_, flag, summary)| (flag, summary));
+    let outcome = match (out.end, flag) {
+        // It may have reached the remote before it was ended.
+        (End::Stopped | End::TimedOut, _) => Outcome::Unknown,
+        (End::Exited(0), SENT) => Outcome::Pushed(confirmed.count),
+        (End::Exited(0), UP_TO_DATE) => Outcome::AlreadyPushed,
+        (End::Exited(_), _) => Outcome::PushFailed,
+    };
+    if let Some((at, ..)) = own
+        && outcome.is_done()
+    {
+        drop_git_lines(&mut lines, at);
+    }
+    let mut output: Vec<_> = lines.into_iter().map(Clean::new).collect();
+    output.extend(Clean::lines(&out.stderr));
+
+    let mut add = |line: &str| output.push(Clean::new(line));
+    if outcome == Outcome::AlreadyPushed {
+        add("GitHub already had these commits.");
+    }
+    if outcome.is_done() && newer > 0 {
+        add(&format!("{} stayed local.", counted(newer, "newer commit")));
+    }
+    if outcome == Outcome::Unknown {
+        add("The push may have gone through. A refresh shows whether it did.");
+    }
+    if outcome == Outcome::PushFailed {
+        if flag == REFUSED && REMOTE_MOVED_ON.iter().any(|why| summary.contains(why)) {
+            add("Press r to refresh and see what changed.");
+        }
+        match out.end {
+            End::Exited(0) => add("git did not say what became of this push."),
+            End::Exited(code) if output.is_empty() => {
+                output.push(Clean::new(&format!("git failed with exit code {code}.")));
+            }
+            _ => {}
+        }
+    }
+    (outcome, output)
+}
+
+/// The last line about this commit and branch: where it is, its flag and its
+/// summary. Its form is `<flag>\t<from>:<to>\t<summary>`.
+fn own_line<'a>(lines: &[&'a str], target: &PushTarget) -> Option<(usize, &'a str, &'a str)> {
+    let (tip, branch) = (target.tip().as_str(), target.remote_branch());
+    let own = format!("{tip}:refs/heads/{branch}");
+    lines.iter().enumerate().rev().find_map(|(at, line)| {
+        let mut fields = line.splitn(3, '\t');
+        let (flag, refs, summary) = (fields.next()?, fields.next()?, fields.next()?);
+        (refs == own).then_some((at, flag, summary))
+    })
+}
+
+/// Leave out what git printed around its line at `at`: `To <address>` right
+/// before it, and `Done` right after. A hook's lines that look alike stay.
+fn drop_git_lines(lines: &mut Vec<&str>, at: usize) {
+    if lines.get(at + 1) == Some(&"Done") {
+        lines.remove(at + 1);
+    }
+    lines.remove(at);
+    if at > 0 && lines[at - 1].starts_with("To ") {
+        lines.remove(at - 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+    use crate::status::{sample, sample_blocked};
+
+    #[test]
+    fn a_plan_lists_what_goes_and_what_does_not() {
+        let mut api = sample("api", 2, 0);
+        api.unpushed[1].tags = vec![Clean::new("v1")];
+        let all = [
+            api.clone(),
+            sample_blocked("web", 1, Block::Diverged),
+            sample("idle", 0, 3),
+            sample_blocked("bare", 0, Block::NoRemote),
+        ];
+        let shown = Shown::from([(
+            api.repo.path.clone(),
+            HashSet::from([api.unpushed[1].id.clone()]),
+        )]);
+        let plan = PushPlan::new(&all, Some(&shown));
+        assert_eq!(plan.question(), "Push 2 commits from 1 repo?");
+        assert_eq!(
+            plan.notes(),
+            [
+                "1 new commit since the table was drawn",
+                "Skipping web: diverged",
+                "Tags not included: v1"
+            ]
+        );
+        let body = plan.body();
+        assert_eq!(body.len(), 3);
+        assert_eq!(
+            body[0].split_whitespace().collect::<Vec<_>>().join(" "),
+            "api main -> example/api main 2 commits"
+        );
+        assert!(
+            body[1].starts_with(&format!("+ {} ", api.unpushed[0].id.short())),
+            "{}",
+            body[1]
+        );
+        assert!(
+            body[2].starts_with(&format!("  {} ", api.unpushed[1].id.short())),
+            "{}",
+            body[2]
+        );
+        assert_eq!(plan.confirm().len(), 1);
+    }
+
+    #[test]
+    fn a_plan_of_several_repos_lines_up() {
+        let mut site = sample("website", 1, 0);
+        site.unpushed[0].tags = vec![Clean::new("v1"), Clean::new("v2")];
+        let all = [
+            sample("api", 12, 0),
+            sample_blocked("gone", 0, Block::NotFound),
+            sample_blocked("bad", 0, Block::ReadFailed(Vec::new())),
+            sample_blocked("mine", 1, Block::PullOnly),
+            site,
+        ];
+        let plan = PushPlan::new(&all, None);
+        assert_eq!(plan.question(), "Push 13 commits from 2 repos?");
+        assert_eq!(
+            plan.notes(),
+            [
+                "Skipping gone: not found",
+                "Skipping bad: read failed",
+                "Skipping mine: pull only",
+                "Tags not included: v1, v2"
+            ]
+        );
+        let body = plan.body();
+        assert_eq!(body.len(), 15);
+        assert_eq!(
+            body[0],
+            "api       main -> example/api main       12 commits"
+        );
+        assert_eq!(
+            body[13],
+            "website   main -> example/website main    1 commit"
+        );
+        assert!(body[1].starts_with("  "), "{}", body[1]);
+        // A repo the table had not listed at all is all new.
+        let plan = PushPlan::new(&all, Some(&Shown::new()));
+        assert_eq!(plan.notes()[0], "13 new commits since the table was drawn");
+        assert!(plan.has_skipped() && !plan.is_empty());
+        assert!(PushPlan::new(&all[1..4], None).is_empty());
+    }
+
+    /// The one push of a repo with 3 commits to push.
+    fn confirmed() -> ConfirmedPush {
+        let mut pushes = PushPlan::new(&[sample("api", 3, 0)], None).confirm();
+        pushes.pop().unwrap()
+    }
+
+    #[test]
+    fn the_push_command() {
+        let push = confirmed();
+        let expected = format!("{}:heads/main", push.target.tip().as_str());
+        assert_eq!(
+            push_args(&push.target, &refspec(&push.target)),
+            [
+                "push",
+                "--porcelain",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "origin",
+                &expected
+            ]
+        );
+    }
+
+    #[test]
+    fn the_outcome_needs_gits_own_line_and_its_exit_code() {
+        let push = confirmed();
+        let id = push.target.tip().as_str();
+        let own =
+            |flag: &str, summary: &str| format!("To /x\n{flag}\t{id}:refs/heads/main\t{summary}\n");
+        let (sent, had) = (own(" ", "a..b"), own("=", "[up to date]"));
+        let (behind, first) = (
+            own("!", "[rejected] (non-fast-forward)"),
+            own("!", "[rejected] (fetch first)"),
+        );
+        let hook_says_no = own("!", "[remote rejected] (declined)");
+        let elsewhere = format!("To /x\n \t{id}:refs/heads/heads/main\ta..b\nDone\n");
+        let hint = "Press r to refresh and see what changed.";
+        let unknown = "The push may have gone through. A refresh shows whether it did.";
+        let exit = End::Exited;
+        let cases = [
+            (exit(0), format!("{sent}Done\n"), Outcome::Pushed(3), vec![]),
+            (
+                exit(0),
+                format!("{had}Done\n"),
+                Outcome::AlreadyPushed,
+                vec!["GitHub already had these commits."],
+            ),
+            // What a hook printed first stays, whatever it looks like.
+            (
+                exit(0),
+                format!("To do\nDone\n{had}{sent}Done\n"),
+                Outcome::Pushed(3),
+                vec!["To do", "Done", "To /x", had.lines().nth(1).unwrap()],
+            ),
+            (exit(1), behind, Outcome::PushFailed, vec![hint]),
+            (exit(1), first, Outcome::PushFailed, vec![hint]),
+            (exit(1), hook_says_no, Outcome::PushFailed, vec![]),
+            (exit(1), sent.clone(), Outcome::PushFailed, vec![]),
+            (exit(1), had.clone(), Outcome::PushFailed, vec![]),
+            (
+                exit(128),
+                String::new(),
+                Outcome::PushFailed,
+                vec!["git failed with exit code 128."],
+            ),
+            // Success, but nothing about the branch that was confirmed.
+            (
+                exit(0),
+                elsewhere,
+                Outcome::PushFailed,
+                vec!["git did not say what became of this push."],
+            ),
+            (
+                exit(0),
+                String::new(),
+                Outcome::PushFailed,
+                vec!["git did not say what became of this push."],
+            ),
+            (End::Stopped, String::new(), Outcome::Unknown, vec![unknown]),
+            (End::Stopped, sent, Outcome::Unknown, vec![unknown]),
+        ];
+        for (end, stdout, outcome, extra) in cases {
+            let out = GitOutput {
+                end,
+                stdout: stdout.clone().into(),
+                stderr: Vec::new(),
+            };
+            let (got, output) = result(&push, 0, Ok(out));
+            let output: Vec<_> = output.iter().map(Clean::as_str).collect();
+            // Only a push that worked loses git's own lines.
+            let mut expected = Clean::lines(stdout.as_bytes());
+            if got.is_done() {
+                expected.clear();
+            }
+            let mut expected: Vec<_> = expected.iter().map(Clean::as_str).collect();
+            let extra: Vec<_> = extra.into_iter().map(Clean::new).collect();
+            expected.extend(extra.iter().map(Clean::as_str));
+            assert_eq!((got, output), (outcome, expected), "{end:?} {stdout:?}");
+        }
+        let error = Error::new(ErrorKind::NotFound, "no such file");
+        assert_eq!(
+            result(&push, 0, Err(error)),
+            (
+                Outcome::PushFailed,
+                vec![Clean::new("Could not run git: no such file")]
+            )
+        );
+    }
+}

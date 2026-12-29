@@ -330,6 +330,14 @@ pub fn read(git: &Git, repo: &Repo) -> RepoStatus {
     read_within(git, repo, READ_LIMIT)
 }
 
+/// A copy with the settings of a read, for any other command that has to see
+/// the same commits as `read`. Never for a fetch, pull or push.
+pub(crate) fn for_reading(git: &Git) -> Git {
+    READ_SETTINGS
+        .iter()
+        .fold(git.clone(), |git, (name, value)| git.setting(name, value))
+}
+
 /// `read` with another limit, for tests.
 #[doc(hidden)]
 pub fn read_within(git: &Git, repo: &Repo, limit: Duration) -> RepoStatus {
@@ -339,9 +347,7 @@ pub fn read_within(git: &Git, repo: &Repo, limit: Duration) -> RepoStatus {
         return status;
     }
     let reader = Reader {
-        git: READ_SETTINGS
-            .iter()
-            .fold(git.clone(), |git, (name, value)| git.setting(name, value)),
+        git: for_reading(git),
         dir: &repo.path,
         limit,
     };
