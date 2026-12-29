@@ -4,6 +4,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// What follows the scheme in an address. A login comes right after it.
 const AFTER_SCHEME: &str = "://";
+/// Stands for part of an address that may hold a password.
+const HIDDEN: &str = "***";
 /// Stands where `cut_end` or `cut_middle` left something out.
 const CUT_MARK: &str = "~";
 
@@ -52,16 +54,24 @@ fn changes_direction(c: char) -> bool {
 }
 
 /// The line without the logins in its addresses: after `://`, everything up to
-/// the last `@` that comes before the next `/`, `?`, `#` or space.
+/// the last `@` that comes before the next `/` or space.
+///
+/// A `?` or `#` before that `@` is either part of a password or the start of a
+/// query that holds an `@`. The two cannot be told apart, so everything up to
+/// the `/` or space becomes `***`, which shows no password and no wrong host.
 fn without_logins(line: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(at) = rest.find(AFTER_SCHEME) {
         let (before, after) = rest.split_at(at + AFTER_SCHEME.len());
         kept.push_str(before);
-        let host_end = after.find(['/', '?', '#', ' ']).unwrap_or(after.len());
+        let host_end = after.find(['/', ' ']).unwrap_or(after.len());
         // The last one, because a password may hold an `@` of its own.
         rest = match after[..host_end].rfind('@') {
+            Some(login_end) if after[..login_end].contains(['?', '#']) => {
+                kept.push_str(HIDDEN);
+                &after[host_end..]
+            }
             Some(login_end) => &after[login_end + 1..],
             None => after,
         };
@@ -183,12 +193,32 @@ mod tests {
             ),
             ("https://https://tok3n@host/x", "https://https://host/x"),
             ("ssh://a@one://b@two", "ssh://one://two"),
-            // A query or a fragment ends the host, so an `@` in it is no login.
-            ("https://host?mail=a@b", "https://host?mail=a@b"),
-            ("https://host#a@b", "https://host#a@b"),
         ] {
             assert_eq!(Clean::new(raw).as_str(), want, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn hides_what_may_be_a_password() {
+        let wrong: Vec<_> = [
+            // A raw `?` or `#` in a password.
+            ("https://me:p?ss@host/x", "https://***/x"),
+            ("https://me:p#ss@host/x", "https://***/x"),
+            ("to https://me:p?ss@host now", "to https://*** now"),
+            // A query or a fragment with an `@`, which reads the same way.
+            ("https://host?mail=a@b", "https://***"),
+            ("https://host#a@b", "https://***"),
+            // No `@`, so no login.
+            ("https://host?page=2", "https://host?page=2"),
+            ("https://host#top", "https://host#top"),
+            // A slash first puts the `@` in the path.
+            ("https://host/x?mail=a@b", "https://host/x?mail=a@b"),
+        ]
+        .into_iter()
+        .map(|(raw, want)| (raw, Clean::new(raw).0, want))
+        .filter(|(_, got, want)| got != want)
+        .collect();
+        assert!(wrong.is_empty(), "(raw, got, want): {wrong:#?}");
     }
 
     #[test]
