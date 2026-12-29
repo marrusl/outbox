@@ -494,6 +494,7 @@ fn the_first_run_saves_and_ctrl_c_does_not() {
     t.wait_for("Folders: ");
     t.send("~/work\n");
     t.wait_for("Save to ~/.config/outbox/config.toml? [Y/n] ");
+    thread::sleep(SETTLE);
     t.send("\n");
     t.wait_for("Saved. Try \"outbox status\".");
     assert_eq!(t.exit_code(), 0);
@@ -528,9 +529,54 @@ fn a_first_run_that_saves_nothing_fails() {
         t.wait_for("Folders: ");
         t.send("~/work\n");
         t.wait_for("[Y/n] ");
+        thread::sleep(SETTLE);
         t.send(answer);
         assert_eq!(t.exit_code(), 1);
         assert!(t.raw().contains(says), "{}", t.raw());
         assert!(!config.exists());
+    }
+}
+
+#[test]
+fn an_enter_typed_before_the_save_question_saves_nothing() {
+    // The second mode gives a program all that was typed at once, so an early
+    // Enter could also wait in a buffer of its own.
+    for mode in ["icanon", "-icanon min 1 time 0"] {
+        let w = World::new();
+        w.repo("api");
+        let config = w.path().join(".config/outbox/config.toml");
+        // Only the program gets the throwaway home folder, not the shell.
+        let script = format!("stty {mode}; HOME=\"$1\" \"$0\" --first-run \"$2\"");
+        let command = [
+            "/bin/sh",
+            "-c",
+            &script,
+            env!("CARGO_BIN_EXE_outbox"),
+            w.path().to_str().unwrap(),
+            config.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let command = command.each_ref().map(String::as_str);
+        let home = std::env::var("HOME").unwrap();
+        let mut t = Term::program(&w, &command, COLS, ROWS, &[("HOME", &home)]);
+        t.wait_for("Folders: ");
+        t.send("~/work\n\n");
+        let question = "Save to ~/.config/outbox/config.toml? [Y/n] ";
+        t.wait_for(question);
+        thread::sleep(SETTLE);
+        // The terminal showed both Enters before the program printed anything,
+        // so the second one was there before the question.
+        let raw = t.raw();
+        assert!(
+            raw.contains("Folders: ~/work\r\n\r\n\r\nFound 1 repo:"),
+            "{mode}: {raw}"
+        );
+        assert!(raw.ends_with(question), "{mode}: {raw}");
+        assert!(!w.path().join(".config").exists(), "{mode}");
+        t.send("\n");
+        assert_eq!(t.exit_code(), 0, "{mode}");
+        let saved = format!("{question}\r\nSaved. ");
+        assert!(t.raw().contains(&saved), "{mode}: {}", t.raw());
+        assert!(config.exists(), "{mode}");
     }
 }

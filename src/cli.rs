@@ -2,7 +2,8 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::fs::File;
+use std::io::{self, BufReader, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -198,7 +199,14 @@ fn open(source: &Source, explicit: bool, out: &mut dyn Write) -> u8 {
 /// normal way.
 fn ask_for_config(source: &Source, out: &mut dyn Write) -> u8 {
     let cwd = std::env::current_dir().ok();
-    match setup(source, cwd.as_deref(), &mut io::stdin().lock(), out) {
+    let saved = own_stdin().and_then(|stdin| {
+        // One byte at a time, so that whatever follows a line stays in the
+        // terminal, where `discard_typed` reaches it. `Stdin` would keep it in
+        // a buffer when the terminal is not in line mode.
+        let mut input = BufReader::with_capacity(1, stdin);
+        setup(source, cwd.as_deref(), &mut input, &mut discard_typed, out)
+    });
+    match saved {
         Ok(true) => print(out, "Saved. Try \"outbox status\".\n", DONE),
         Ok(false) => INCOMPLETE,
         Err(error) => {
@@ -496,8 +504,7 @@ fn ask(lines: &[String], question: &str, stop: &Stop, out: &mut dyn Write) -> io
         write_all(out, &format!("{line}\n"))?;
     }
     write_all(out, &format!("{question} [y/N] "))?;
-    // Whatever was typed by now was typed before the question could be read.
-    retry_on_intr(|| tcflush(rustix::stdio::stdin(), QueueSelector::IFlush))?;
+    discard_typed()?;
     // On a thread, because Ctrl+C does not end a read. Waiting with `poll` for
     // something to read is not enough: on macOS it does not work on `/dev/tty`,
     // and a program that was in the background can find its input taken by then.
@@ -515,6 +522,19 @@ fn ask(lines: &[String], question: &str, stop: &Stop, out: &mut dyn Write) -> io
         }
     }
     Ok(Vec::new())
+}
+
+/// Standard input without the buffer of `Stdin`.
+fn own_stdin() -> io::Result<File> {
+    Ok(File::from(rustix::stdio::stdin().try_clone_to_owned()?))
+}
+
+/// Drop what was typed and not read yet. Called once a question is shown,
+/// because whatever was typed by then was typed before it could be read.
+fn discard_typed() -> io::Result<()> {
+    Ok(retry_on_intr(|| {
+        tcflush(rustix::stdio::stdin(), QueueSelector::IFlush)
+    })?)
 }
 
 /// Read up to and including the first control character, which normally is

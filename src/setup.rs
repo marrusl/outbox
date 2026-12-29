@@ -31,19 +31,26 @@ const HOME_MARK: &str = "~";
 /// `Ok(true)`: saved. `Ok(false)`: no yes, so nothing was written. An error: it
 /// could not be saved.
 ///
+/// `discard` drops input that is waiting to be read. It is called once the save
+/// question is shown, so that an Enter typed before that is not taken for a yes.
+/// It cannot reach what `input` keeps in a buffer, so `input` must keep nothing
+/// after the end of a line.
+///
 /// Call it before anything listens for Ctrl+C, which then ends the program the
 /// normal way. Nothing is written before the last answer.
 pub fn setup(
     source: &Source,
     cwd: Option<&Path>,
     input: &mut dyn BufRead,
+    discard: &mut dyn FnMut() -> io::Result<()>,
     out: &mut dyn Write,
 ) -> io::Result<bool> {
     let places = Places::new(&source.home, cwd);
     let prompt = places.prompt();
     out.write_all(INTRO.as_bytes())?;
     let choice = loop {
-        let Some(typed) = ask(&prompt, input, out)? else {
+        show(&prompt, out)?;
+        let Some(typed) = read_answer(input)? else {
             return nothing_saved("\n", out);
         };
         let folders = places.folders(&typed);
@@ -57,8 +64,9 @@ pub fn setup(
     };
     let found = places.found(&discover(&choice.config));
     let path = places.shown(&source.path);
-    let question = format!("\n{found}\nSave to {path}? [Y/n] ");
-    match ask(&question, input, out)? {
+    show(&format!("\n{found}\nSave to {path}? [Y/n] "), out)?;
+    discard()?;
+    match read_answer(input)? {
         None => nothing_saved("\n", out),
         Some(typed) if is_yes(&typed) => {
             save(&source.path, |file| {
@@ -76,15 +84,15 @@ fn nothing_saved(start: &str, out: &mut dyn Write) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Print the question and read a line, without the spaces around it. None if
-/// the input ended before the newline.
-fn ask(
-    question: &str,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> io::Result<Option<Vec<u8>>> {
+/// Print a question.
+fn show(question: &str, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(question.as_bytes())?;
-    out.flush()?;
+    out.flush()
+}
+
+/// Read a line, without the spaces around it. None if the input ended before
+/// the newline.
+fn read_answer(input: &mut dyn BufRead) -> io::Result<Option<Vec<u8>>> {
     // Bytes, because a folder name need not be UTF-8 and `read_line` would fail.
     let mut line = Vec::new();
     input.read_until(b'\n', &mut line)?;
@@ -335,17 +343,7 @@ mod tests {
 
     /// Run setup from `cwd`, with `typed` as everything typed.
     fn run(home: &Path, cwd: &Path, typed: &str) -> Run {
-        let source = Source {
-            path: home.join(".config/outbox/config.toml"),
-            home: home.into(),
-        };
-        let mut shown = vec![];
-        let saved = setup(&source, Some(cwd), &mut typed.as_bytes(), &mut shown);
-        Run {
-            saved,
-            shown: String::from_utf8(shown).unwrap(),
-            config: source.path,
-        }
+        run_bytes(home, Some(cwd), typed.as_bytes())
     }
 
     fn load(home: &Path, run: &Run) -> Config {
@@ -625,7 +623,7 @@ Save to ~/.config/outbox/config.toml? [Y/n] "
             home: home.into(),
         };
         let mut shown = vec![];
-        let saved = setup(&source, cwd, &mut &typed[..], &mut shown);
+        let saved = setup(&source, cwd, &mut &typed[..], &mut || Ok(()), &mut shown);
         Run {
             saved,
             shown: String::from_utf8(shown).unwrap(),
