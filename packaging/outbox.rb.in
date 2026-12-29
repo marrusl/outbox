@@ -1,0 +1,22 @@
+class Outbox < Formula
+  desc "Show and send unpushed commits across many git repos"
+  homepage "https://github.com/marrusl/outbox"
+  url "@URL@"
+  version "@VERSION@"
+  sha256 "@SHA256@"
+  license "MIT"
+
+  # It also runs git, but the one already on the PATH. A second git from here
+  # could take its place, without the sign-in that the first one is set up for.
+  depends_on "rust" => :build
+
+  def install
+    system "cargo", "install", *std_cargo_args
+    generate_completions_from_executable(bin/"outbox", "completions", shells: [:fish])
+  end
+
+  test do
+    (testpath/"config.toml").write("repos = [\"#{testpath}/missing\"]\n")
+    assert_match "setup problem", shell_output("#{bin}/outbox summary --config #{testpath}/config.toml")
+  end
+end

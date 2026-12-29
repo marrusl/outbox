@@ -1,0 +1,88 @@
+name: Release
+# Pushing a v* tag checks, tests and publishes a release. A manual run rehearses
+# all of it except publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - id: check
+        run: |
+          set -euo pipefail
+          # Only from [package], since a dependency can have such a line too.
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  ci:
+    needs: version
+    # The most that the jobs in ci.yml can get.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+  # Fills in the formula, then installs and tests exactly that file.
+  formula:
+    needs: [version, ci]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          # A rehearsal has no tag, so it uses the commit's own tarball.
+          ref=$GITHUB_SHA
+          [ "$GITHUB_REF_TYPE" = tag ] && ref=refs/tags/$GITHUB_REF_NAME
+          url=https://github.com/$GITHUB_REPOSITORY/archive/$ref.tar.gz
+          # -f: an error page must not be hashed as if it were the source.
+          curl -fsSL -o src.tar.gz "$url"
+          sha=$(shasum -a 256 src.tar.gz | cut -d' ' -f1)
+          brew tap-new --no-git local/outbox
+          file=$(brew --repository local/outbox)/Formula/outbox.rb
+          sed -e "s|@URL@|$url|" -e "s|@VERSION@|$VERSION|" -e "s|@SHA256@|$sha|" packaging/outbox.rb.in > "$file"
+          brew style "$file"
+          # The full name also tells Homebrew to trust this formula.
+          brew install local/outbox/outbox
+          brew test local/outbox/outbox
+          { echo 'Formula/outbox.rb for the tap:'; echo '```ruby'; cat "$file"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+  publish:
+    # No always() or failure() here: either would publish after a red check.
+    needs: [version, ci, formula]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          # No earlier tag for the first release, so its notes list every commit.
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          git log --format='- %s' "${previous:+$previous..}$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
