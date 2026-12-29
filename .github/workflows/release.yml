@@ -36,10 +36,15 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
-  # Fills in the formula, then installs and tests exactly that file.
+  # Fills in the formula, then installs and tests exactly that file. If one
+  # system fails, so does this job, and nothing is published.
   formula:
     needs: [version, ci]
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     env:
@@ -51,10 +56,10 @@ jobs:
           persist-credentials: false
       - run: |
           set -euo pipefail
-          # A rehearsal has no tag, so it uses the commit's own tarball.
-          ref=$GITHUB_SHA
-          [ "$GITHUB_REF_TYPE" = tag ] && ref=refs/tags/$GITHUB_REF_NAME
-          url=https://github.com/$GITHUB_REPOSITORY/archive/$ref.tar.gz
+          # Ubuntu's image has Homebrew here, but not on the PATH.
+          PATH=$PATH:/home/linuxbrew/.linuxbrew/bin
+          # The commit, even for a tag: a tag can move after the checks ran.
+          url=https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz
           # -f: an error page must not be hashed as if it were the source.
           curl -fsSL -o src.tar.gz "$url"
           sha=$(shasum -a 256 src.tar.gz | cut -d' ' -f1)
@@ -65,7 +70,10 @@ jobs:
           # The full name also tells Homebrew to trust this formula.
           brew install local/outbox/outbox
           brew test local/outbox/outbox
-          { echo 'Formula/outbox.rb for the tap:'; echo '```ruby'; cat "$file"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Once is enough: both systems fill in the same commit.
+          if [ "$RUNNER_OS" = macOS ]; then
+            { echo 'Formula/outbox.rb for the tap:'; echo '```ruby'; cat "$file"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
   publish:
     # No always() or failure() here: either would publish after a red check.
     needs: [version, ci, formula]
@@ -83,6 +91,14 @@ jobs:
       - run: |
           set -euo pipefail
           # No earlier tag for the first release, so its notes list every commit.
-          previous=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
-          git log --format='- %s' "${previous:+$previous..}$GITHUB_REF_NAME" > notes.md
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)
+          git log --format='- %s' "${previous:+$previous..}$GITHUB_SHA" > notes.md
+          # Last, so that little time is left for the tag to move. For an annotated
+          # tag the second line, with ^{}, names the commit.
+          tag=refs/tags/$GITHUB_REF_NAME
+          tagged=$(git ls-remote origin "$tag" "$tag^{}" | tail -1 | cut -f1)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME is now at ${tagged:-no commit}, but $GITHUB_SHA was checked"
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
