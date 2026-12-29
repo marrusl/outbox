@@ -73,10 +73,10 @@ pub struct App {
     pub commit_top: usize,
     /// Whether the list of keys is open.
     pub help: bool,
-    /// Whether two panes are shown. The event loop sets it from the size.
-    pub two_panes: bool,
-    /// How many rows a page holds. The event loop sets it from the size.
-    pub page: usize,
+    /// Whether two panes are shown.
+    two_panes: bool,
+    /// How many commits are shown at once, and how far a page key moves.
+    page: usize,
     /// From opening or `r` until `Loaded` or `LoadFailed`.
     loading: bool,
     /// Why the config could not be read. Stays until it can be.
@@ -107,6 +107,14 @@ impl App {
             load_error: None,
             notice: None,
         }
+    }
+
+    /// Take in the size of the window: whether two panes are shown, and how many
+    /// commits fit. The highlight is in view again as soon as this returns.
+    pub fn set_layout(&mut self, two_panes: bool, page: usize) {
+        self.two_panes = two_panes;
+        self.page = page;
+        self.keep_commit_in_view();
     }
 
     /// Take in what happened. Returns what to do about it, in order.
@@ -399,15 +407,14 @@ fn is_skipped(status: &RepoStatus) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::status::{sample, sample_blocked};
 
     /// An app that has read and fetched these repos, with two panes.
-    fn app(statuses: &[RepoStatus]) -> App {
+    pub(in crate::tui) fn app(statuses: &[RepoStatus]) -> App {
         let mut app = App::new();
-        app.page = 5;
-        app.two_panes = true;
+        app.set_layout(true, 5);
         load(&mut app, statuses);
         app
     }
@@ -425,7 +432,7 @@ mod tests {
     }
 
     /// Send keys, named and separated by spaces. Returns every effect.
-    fn press(app: &mut App, keys: &str) -> Vec<Effect> {
+    pub(in crate::tui) fn press(app: &mut App, keys: &str) -> Vec<Effect> {
         let event = |name: &str| {
             let code = match name {
                 "Esc" => KeyCode::Esc,
@@ -551,7 +558,7 @@ mod tests {
         assert_eq!(selected(&a).len(), 0);
         press(&mut a, "Tab");
         assert_eq!(a.screen, Screen::Commits);
-        a.two_panes = false;
+        a.set_layout(false, 5);
         press(&mut a, "Tab");
         assert_eq!(a.screen, Screen::Commits);
         assert_eq!(press(&mut a, "^C"), [Effect::Quit]);
@@ -645,7 +652,7 @@ mod tests {
         assert_eq!(a.status_line(), "Looking for repos.");
         a.update(Msg::Loaded(vec![]));
         for two_panes in [false, true] {
-            a.two_panes = two_panes;
+            a.set_layout(two_panes, 5);
             assert_eq!(press(&mut a, keys), []);
             assert_eq!((a.cursor, a.commit_cursor, a.commit_top), (0, 0, 0));
             assert!(a.current().is_none() && a.commits().is_empty());
@@ -736,12 +743,33 @@ mod tests {
         press(&mut a, "Esc j");
         assert_eq!((label(&a), place(&a)), ("b", (0, 0)));
         // A list can become empty, and a window too small to hold a row.
-        a.page = 0;
+        a.set_layout(true, 0);
         fetched(&mut a, sample_blocked("b", 0, Block::NoCommits));
         a.rows[1].status.recent.clear();
         press(&mut a, "Enter j PgDn G");
         assert_eq!(place(&a), (0, 0));
         assert!(opened(press(&mut a, "o")).ends_with("example/b"));
+    }
+
+    #[test]
+    fn a_resize_keeps_the_highlight_in_view_without_a_key() {
+        let place = |a: &App| (a.commit_cursor, a.commit_top);
+        let mut a = app(&[sample("a", 20, 0)]);
+        a.set_layout(true, 10);
+        press(&mut a, "Enter PgDn k");
+        assert_eq!(place(&a), (9, 1));
+        a.set_layout(false, 4);
+        assert_eq!(place(&a), (9, 6)); // shrinking moves the list up to it
+        a.set_layout(true, 8);
+        assert_eq!(place(&a), (9, 6)); // growing with enough below moves nothing
+        a.set_layout(true, 16);
+        assert_eq!(place(&a), (9, 4)); // and otherwise keeps the page full
+        a.set_layout(true, 100);
+        assert_eq!(place(&a), (9, 0));
+        // The new layout holds for the next key too.
+        a.set_layout(false, 3);
+        press(&mut a, "g PgDn Tab");
+        assert_eq!((place(&a), a.screen), ((3, 1), Screen::Commits));
     }
 
     #[test]
