@@ -1240,7 +1240,7 @@ fn settings_do_not_change_a_commit() {
         ("diff.odd.textconv", "false"),
     ] {
         w.sh(&r, &["config", "--global", key, value]);
-        // With this one every `git log` fails, and the repo shows git's message.
+        // With this one `git status` fails, and the repo shows git's message.
         let no_list = value == NO_ORDER;
         if read() != before || (!no_list && list() != listed) {
             wrong.push(format!("{key}={value}"));
