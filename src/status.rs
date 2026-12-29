@@ -837,6 +837,8 @@ impl<'a> Reader<'a> {
         let mut args = vec![
             "log",
             "-z",
+            // For `i18n.logOutputEncoding`, which would garble the subjects.
+            "--encoding=UTF-8",
             "--no-show-signature",
             "--decorate=full",
             "--decorate-refs=refs/tags/*",

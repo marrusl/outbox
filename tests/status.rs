@@ -1169,6 +1169,7 @@ fn a_commit_of_thousands_of_files_is_read_whole() {
 
 #[test]
 fn settings_do_not_change_a_commit() {
+    const NO_ORDER: &str = "/nonexistent/order";
     let w = World::new();
     let r = w.repo("api");
     merge(&w, &r);
@@ -1196,7 +1197,9 @@ fn settings_do_not_change_a_commit() {
             .each_ref()
             .map(|id| commit_detail(&w.git(), &repo_at(&r), id))
     };
-    let before = read();
+    let list = || see(&w, &r).unpushed;
+    let (before, listed) = (read(), list());
+    assert_eq!(listed[0].subject.as_str(), "caf\u{e9}");
     let renames = &before[2].as_ref().unwrap().files;
     assert_eq!(renames.iter().filter(|(kind, _)| *kind == 'R').count(), 5);
 
@@ -1227,7 +1230,7 @@ fn settings_do_not_change_a_commit() {
         ("diff.renames", "copies"),
         ("diff.renameLimit", "1"),
         ("diff.orderFile", order),
-        ("diff.orderFile", "/nonexistent/order"),
+        ("diff.orderFile", NO_ORDER),
         ("diff.ignoreSubmodules", "all"),
         ("diff.submodule", "log"),
         ("diff.noPrefix", "true"),
@@ -1237,7 +1240,9 @@ fn settings_do_not_change_a_commit() {
         ("diff.odd.textconv", "false"),
     ] {
         w.sh(&r, &["config", "--global", key, value]);
-        if read() != before {
+        // With this one every `git log` fails, and the repo shows git's message.
+        let no_list = value == NO_ORDER;
+        if read() != before || (!no_list && list() != listed) {
             wrong.push(format!("{key}={value}"));
         }
         w.sh(&r, &["config", "--global", "--unset", key]);

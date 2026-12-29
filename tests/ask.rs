@@ -146,6 +146,19 @@ fn only_a_yes_typed_after_the_question_pushes() {
 }
 
 #[test]
+fn the_question_shows_subjects_in_utf_8_whatever_git_is_set_to() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "caf\u{e9}");
+    w.sh(&r, &["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+    let mut t = start(&w, &["push"]);
+    t.wait_for("[y/N]");
+    assert!(t.raw().contains(" caf\u{e9}"), "{}", t.raw());
+    t.send("n\n");
+    assert_eq!(t.exit_code(), 1);
+}
+
+#[test]
 fn an_unknown_name_stops_everything() {
     let w = World::new();
     let r = w.repo("api");
