@@ -48,10 +48,12 @@ pub fn run(source: Source) -> io::Result<u8> {
     let (tx, results) = mpsc::channel();
     // With this stop as well, so that a signal reaches git at once.
     let mut worker = Worker::new(Git::default().ending_with(&stop), source, tx);
-    // After the worker, so that it is dropped first: the terminal is back before
-    // the wait for git, which can take 2 seconds.
-    let mut display = Display::open()?;
-    let ended = follow(&mut display, &mut worker, &results, &stop);
+    // The display is gone at the end of this, so the terminal is back before the
+    // wait for git, which can take 2 seconds.
+    let ended =
+        Display::open().and_then(|mut display| follow(&mut display, &mut worker, &results, &stop));
+    drop(worker);
+    // Only now, because a signal can also come during that wait.
     if stop.level() != StopLevel::Run {
         // Also when the terminal went away, where an error may have come first.
         return Ok(INTERRUPTED);

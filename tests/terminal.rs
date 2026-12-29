@@ -252,6 +252,26 @@ fn signals_do_not_leave_a_git_that_ends_slowly() {
 }
 
 #[test]
+fn a_signal_after_q_while_git_ends_still_counts() {
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let w = World::new();
+        let r = w.repo("api");
+        // Ends only when it is killed, 2 seconds later.
+        let mark = stick_fetch(&w, &r, "trap '' TERM;");
+        let mut t = open(&w, &[]);
+        wait_until(|| started(&mark));
+        wait_until(|| t.screen().alternate_screen());
+        t.send("q");
+        wait_until(|| !t.screen().alternate_screen());
+        assert!(!gone(&mark));
+        t.signal(signal);
+        assert_eq!(t.exit_code(), 130, "{signal:?}");
+        assert!(gone(&mark));
+        assert_restored(&t);
+    }
+}
+
+#[test]
 fn quitting_does_not_wait_for_the_folder_search() {
     let w = World::new();
     for n in 0..300 {
