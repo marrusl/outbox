@@ -46,6 +46,14 @@ fn text(report: &Report) -> Vec<&str> {
     report.output.iter().map(Clean::as_str).collect()
 }
 
+/// Remove `main` from the bare remote and leave a branch called `heads/main`,
+/// at the same commit. Git takes `heads/main` for that one then.
+fn rename_remote_main(w: &World, name: &str) {
+    let remote = w.path().join(format!("remotes/example/{name}.git"));
+    w.sh(&remote, &["update-ref", "refs/heads/heads/main", "main"]);
+    w.sh(&remote, &["update-ref", "-d", "refs/heads/main"]);
+}
+
 /// Every ref the bare remote has, with its commit.
 fn remote_refs(w: &World, name: &str) -> String {
     let remote = w.path().join(format!("remotes/example/{name}.git"));
@@ -323,10 +331,7 @@ fn a_push_to_another_branch_is_unknown_and_named() {
     let w = World::new();
     let r = w.repo("api");
     let two = w.commit(&r, "two");
-    // Git takes `heads/main` for this one once `main` itself is gone.
-    let remote = w.path().join("remotes/example/api.git");
-    w.sh(&remote, &["update-ref", "refs/heads/heads/main", "main"]);
-    w.sh(&remote, &["update-ref", "-d", "refs/heads/main"]);
+    rename_remote_main(&w, "api");
     let reports = go(&w, plan_for(&w, &[&r]).confirm());
     assert_eq!(w.remote_tip("api", "heads/main"), two.as_str());
     assert_eq!(reports[0].outcome, Outcome::Unknown);
@@ -335,6 +340,39 @@ fn a_push_to_another_branch_is_unknown_and_named() {
     assert!(seen.iter().any(|seen| seen.contains(&line)), "{seen:?}");
     let named = "By git's output, the commits went to heads/main and not to main.";
     assert_eq!(seen[seen.len() - 2..], [named, MAY_HAVE_GONE]);
+}
+
+#[test]
+fn a_hook_cannot_hide_that_a_push_went_to_another_branch() {
+    // What the hook prints, for `printf`. `ID` stands for the commit.
+    let prints: [&[u8]; 8] = [
+        br" \tID:refs/heads/main\ta..b\n",
+        br"=\tID:refs/heads/main\t[up to date]\n",
+        br"To /x\n \tID:refs/heads/main\ta..b\nDone\n",
+        // No newline before git's own output begins.
+        br" \tID:refs/heads/main\ta..b",
+        br" \tID:refs/heads/main\t",
+        // Carriage returns, and bytes that are not UTF-8.
+        br" \tID:refs/heads/main\ta..b\r\n",
+        br"\r \tID:refs/heads/main\ta..b\r",
+        br"\377\n \tID:refs/heads/main\t\377\n\377",
+    ];
+    for print in prints {
+        let print = std::str::from_utf8(print).unwrap();
+        let w = World::new();
+        let r = w.repo("api");
+        let two = w.commit(&r, "two");
+        rename_remote_main(&w, "api");
+        let print = print.replace("ID", two.as_str());
+        w.hook(&r, "pre-push", &format!("printf '{print}'"));
+        let reports = go(&w, plan_for(&w, &[&r]).confirm());
+        assert_eq!(w.remote_tip("api", "main"), "", "{print}");
+        assert_eq!(w.remote_tip("api", "heads/main"), two.as_str(), "{print}");
+        assert_eq!(reports[0].outcome, Outcome::Unknown, "{print}");
+        let seen = text(&reports[0]);
+        let named = "By git's output, the commits went to heads/main and not to main.";
+        assert_eq!(seen[seen.len() - 2..], [named, MAY_HAVE_GONE], "{print}");
+    }
 }
 
 #[test]
