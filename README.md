@@ -4,19 +4,30 @@
 or pulls them by name. You list the folders your repos live in once, and it
 finds the repos on its own. It runs on macOS and Fedora.
 
-It is at an early stage. The plain commands and the first-run setup work. On its
-own, `outbox` opens a full screen view that fetches, shows your repos and their
-commits, and pushes or pulls the ones you select. Enter on a commit opens it in
-full, with its message and a list of the files it changed. `?` lists its keys.
-
-Leave that view open, and it updates the status of your repos every few seconds
-from local data. That contacts no remote: only opening the view or pressing `r`,
-`p` or `P` does.
+`outbox` on its own opens a full screen view for reading the commits, selecting
+repos, and pushing or pulling them. The same actions exist as plain commands.
 
 ## Install
 
-You need git and Rust 1.88 or newer. On Fedora, install them first (fish is only
-needed for completion and the greeting below):
+You need git 2.31 or newer. Fetches use options that came with git 2.29, and the
+view of one commit uses one that came with 2.31.
+
+### With Homebrew
+
+<!-- Before the first release: replace TAP with the name of the tap. -->
+
+```sh
+brew install marrusl/TAP/outbox
+```
+
+This builds `outbox` from source, so Homebrew installs Rust for the build. It
+also installs the fish completion. It does not install git: `outbox` runs the one
+on your `PATH`.
+
+### From source
+
+You need Rust 1.88 or newer. On Fedora, install what the build and `outbox` need
+first (fish is only needed for completion and the greeting below):
 
 ```sh
 sudo dnf install cargo gcc git fish
@@ -60,6 +71,71 @@ in it is refused, and you are asked again.
 Nothing is written until you answer the last question with Enter, `y` or `yes`.
 An existing config is never replaced. The setup contacts no remote, but the view
 that opens after it fetches.
+
+## The full screen view
+
+```
+  Repo                    push pull  State          | api  main -> example/api main
+> api                        2                      | https://github.com/example/api
+ *website                    1       1 changed      |
+  notes                           1                 | To push (2)
+                                                    | 2bd4b77 return 404 for unknown ids
+                                                    | f5ac4ff add health check
+
+1 selected: 1 commit to push.
+space select | a all | p pull | P push | enter commits | o GitHub | ? help
+```
+
+The left side is the same table that `outbox status` prints, explained under
+[Commands](#commands). `>` marks the highlighted repo and `*` the selected ones.
+The right side shows the commits of the highlighted repo: those to push, then
+those to pull, or the ten latest if there are neither. It also says why a repo is
+blocked or why its fetch failed.
+
+The view needs a window of at least 80 by 24. Below 100 columns it shows one side
+at a time, and Enter opens the commits.
+
+| Key | What it does |
+|---|---|
+| Up, Down, `j`, `k` | Move by line |
+| PgUp, PgDn | Move by page |
+| `g`, `G` | Go to the top or bottom |
+| Space | Select or clear the highlighted repo |
+| `a` | Select every repo; again to clear all |
+| `p` | Pull the selected repos, or the highlighted one |
+| `P` | Push, same rule, after confirmation |
+| Enter | Open the repo's commits or a run's output, then one commit |
+| Esc | Go back, or clear the selection. Never quits or stops a run |
+| Tab | Switch panes when two are shown |
+| `o` | Open on GitHub: the commit if it is there, or the repo |
+| `r` | Find repos again, fetch, refresh and re-sort |
+| `?` | Show or close this list |
+| `q` | Go back one level; quit from the table |
+| Ctrl+C | Stop a run, again to stop git too. With no run, quit |
+
+**Push.** `P` reads the repos again and then asks. The question lists every
+commit that would go out and where it would go, with a `+` before those that were
+not in the table yet. It also names the selected repos it skips, with the reason,
+and tags that stay behind. Only `y` pushes. Enter does nothing, and Esc cancels.
+
+**Pull.** `p` fetches and then fast-forwards, without a question.
+
+**After a run**, the right side shows what git and its hooks printed. Repos that
+failed stay selected, so the same key tries them again.
+
+**One commit.** Enter on a commit opens it over the whole width: its author and
+date, its full message, and a list of the files it changed. There is no diff.
+
+**Updates.** Leave the view open, and about every 10 seconds it looks for new
+repos, commits and changes. That uses local data only and contacts no remote.
+Only opening the view, `r`, `p` and a push you confirmed do. So pull counts are as
+of the last fetch, and once that is 10 minutes old, the view says so.
+
+**Links.** `o` opens the browser. A commit you have not pushed has no page yet,
+so `o` opens the repo's page instead. With no browser to open, as over SSH, the
+view shows the address. Only repos on github.com have links.
+
+Set `NO_COLOR` to turn colors off.
 
 ## Commands
 
@@ -181,14 +257,14 @@ line.
 
 ## What it will not do
 
-- Push without you typing `y` or `yes` after seeing the commits.
+- Push before you have seen the commits and answered yes.
 - Force push or rebase.
 - Push tags or submodules.
 - Create a branch on the remote. Publish a new branch yourself with
   `git push -u origin main`, with your remote and branch names.
 - Create a merge commit or rebase on pull. Pulls only fast-forward, so a
   diverged repo is left for you.
-- Fetch or push on a schedule.
+- Fetch, pull or push on a schedule, not even while the view is open.
 
 It runs your installed `git`, so your git hooks run as usual, including
 `pre-push` on a push. It also will not push a repo if git would send the branch
@@ -196,15 +272,17 @@ somewhere other than its upstream.
 
 ## fish
 
-Install completion for commands and repo names:
+Homebrew installs completion for commands and repo names. After an install from
+source, do it yourself:
 
 ```fish
-mkdir -p ~/.config/fish/completions ~/.config/fish/functions
+mkdir -p ~/.config/fish/completions
 outbox completions fish > ~/.config/fish/completions/outbox.fish
 ```
 
 To see what is waiting each time you open a shell, put this in
-`~/.config/fish/functions/fish_greeting.fish`:
+`~/.config/fish/functions/fish_greeting.fish`, and create that folder if it is
+not there:
 
 ```fish
 function fish_greeting
@@ -252,13 +330,33 @@ stuck one.
 - The setup cannot take a folder name with a comma, or a folder with no repos
   yet. Add those to the config by hand.
 - Completion is for fish only. Linux distributions other than Fedora are
-  untested, and there are no packages or ready-built binaries.
+  untested, and there are no ready-built binaries.
 
 ## Building and testing
 
 `scripts/check` runs the format check, clippy and the tests. The tests need fish,
 and on Fedora the checks also need `rustfmt` and `clippy`. [AGENTS.md](AGENTS.md)
 holds the rules for changes.
+
+## Releasing
+
+1. Set `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows,
+   and commit both. The tag has to match that version.
+2. Push `main`. Then run the Release workflow by hand from the Actions page. It
+   rehearses everything except publishing.
+3. Push the tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The
+   workflow then runs again and creates the GitHub release.
+4. Copy the formula from the summary of the tag's run to `Formula/outbox.rb` in
+   the tap, then commit and push it. The formula from a rehearsal points at a
+   commit, not at the release.
+
+Before the first release, choose the tap and put its name under
+[Install](#install).
+
+To move from an install from source to the Homebrew one, run
+`cargo uninstall outbox`, remove `~/.config/fish/completions/outbox.fish`, and
+then `brew install` it. Otherwise the old program or completion can still be
+used.
 
 ## License
 
