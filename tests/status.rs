@@ -1,0 +1,617 @@
+//! Reading one repo: its counts, its commits and what may be pushed or pulled.
+
+mod support;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use outbox::discover::Repo;
+use outbox::git::Stop;
+use outbox::remote::RemoteAddr;
+use outbox::status::{Block, RepoStatus, read, read_within};
+use outbox::text::Clean;
+use support::{World, repo_at, tripwire};
+
+/// Read a repo that may be pushed.
+fn see(w: &World, repo: &Path) -> RepoStatus {
+    read(&w.git(), &repo_at(repo))
+}
+
+/// How many commits wait to be pushed and pulled.
+fn counts(status: &RepoStatus) -> (usize, usize) {
+    (status.unpushed.len(), status.to_pull.len())
+}
+
+/// Change one file on a new branch and on main, then run `git <how> side`,
+/// which stops on the conflict.
+fn conflict(w: &World, repo: &Path, how: &str) {
+    let change = |text: &str| {
+        std::fs::write(repo.join("base"), text).unwrap();
+        w.sh(repo, &["add", "base"]);
+        w.sh(repo, &["commit", "-qm", text]);
+    };
+    w.sh(repo, &["switch", "-qc", "side"]);
+    change("theirs");
+    w.sh(repo, &["switch", "-q", "main"]);
+    change("ours");
+    w.git().run(repo, &[how, "side"], None).unwrap();
+}
+
+/// What a blocked push says, as one text.
+fn reason(status: &RepoStatus) -> String {
+    let lines = status.push.as_ref().unwrap_err().explain();
+    let lines: Vec<_> = lines.iter().map(Clean::as_str).collect();
+    lines.join("\n")
+}
+
+#[test]
+fn a_normal_repo() {
+    let w = World::new();
+    let r = w.repo("api");
+    let two = w.commit(&r, "two");
+    w.sh(&r, &["tag", "-a", "v1,rc", "-m", "x"]);
+    let three = w.commit(&r, "three");
+    std::fs::write(r.join("a"), "a").unwrap();
+    w.sh(&r, &["add", "a"]);
+    w.sh(&r, &["commit", "-qm", "four"]);
+    w.sh(&r, &["mv", "a", "b"]); // a rename is one change, though git prints two paths
+    std::fs::write(r.join("odd\nname"), "").unwrap();
+    let s = see(&w, &r);
+    assert_eq!(
+        (counts(&s), s.changed, s.state().as_str()),
+        ((3, 0), 2, "2 changed")
+    );
+    assert_eq!((&s.unpushed[1].id, &s.unpushed[2].id), (&three, &two));
+    assert_eq!(s.unpushed[2].tags, [Clean::new("v1,rc")]);
+    let target = s.push.unwrap();
+    assert_eq!(
+        (target.tip(), target.remote_branch()),
+        (&s.unpushed[0].id, "main")
+    );
+}
+
+#[test]
+fn every_blocked_state() {
+    // name, setup, unpushed count, state, can pull
+    type Setup = fn(&World, &Path);
+    let cases: &[(&str, Setup, usize, &str, bool)] = &[
+        (
+            "nocommits",
+            |w, r| {
+                w.sh(r, &["switch", "-q", "--orphan", "x"]);
+            },
+            0,
+            "no commits",
+            false,
+        ),
+        (
+            "detached",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(r, &["checkout", "-q", "--detach"]);
+            },
+            1,
+            "detached",
+            false,
+        ),
+        (
+            "noremote",
+            |w, r| {
+                w.sh(r, &["remote", "remove", "origin"]);
+            },
+            1,
+            "no remote",
+            false,
+        ),
+        (
+            "noupstream",
+            |w, r| {
+                w.sh(r, &["switch", "-qc", "x"]);
+                w.commit(r, "two");
+            },
+            1,
+            "no upstream",
+            false,
+        ),
+        (
+            "localupstream",
+            |w, r| {
+                w.sh(r, &["switch", "-qc", "x", "--track", "main"]);
+                w.commit(r, "two");
+            },
+            1,
+            "no upstream",
+            false,
+        ),
+        (
+            "gone",
+            |w, r| {
+                w.sh(r, &["update-ref", "-d", "refs/remotes/origin/main"]);
+            },
+            1,
+            "no upstream",
+            false,
+        ),
+        (
+            "topic",
+            |w, r| {
+                w.sh(r, &["switch", "-qc", "x", "origin/main"]);
+                w.commit(r, "two");
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "pushurl",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(r, &["config", "remote.origin.pushurl", "/other"]);
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "twourls",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(r, &["remote", "set-url", "--add", "origin", "/other"]);
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "insteadof",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(r, &["config", "url./other.pushInsteadOf", "/"]);
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "pushremote",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(r, &["config", "remote.pushDefault", "fork"]);
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "refspec",
+            |w, r| {
+                w.commit(r, "two");
+                w.sh(
+                    r,
+                    &[
+                        "config",
+                        "remote.origin.push",
+                        "refs/heads/main:refs/heads/x",
+                    ],
+                );
+            },
+            1,
+            "push elsewhere",
+            true,
+        ),
+        (
+            "merging",
+            |w, r| conflict(w, r, "merge"),
+            1,
+            "merging",
+            false,
+        ),
+        (
+            "rebasing",
+            |w, r| conflict(w, r, "rebase"),
+            1,
+            "rebasing",
+            false,
+        ),
+        (
+            "picking",
+            |w, r| conflict(w, r, "cherry-pick"),
+            1,
+            "cherry-picking",
+            false,
+        ),
+        (
+            "reverting",
+            |w, r| {
+                w.commit(r, "two");
+                std::fs::write(r.join(".git/REVERT_HEAD"), "x").unwrap();
+            },
+            1,
+            "reverting",
+            false,
+        ),
+        (
+            "emptygit",
+            |_, r| {
+                std::fs::remove_dir_all(r.join(".git")).unwrap();
+                std::fs::create_dir(r.join(".git")).unwrap();
+            },
+            0,
+            "read failed",
+            false,
+        ),
+    ];
+    for (name, setup, unpushed, state, can_pull) in cases {
+        let w = World::new();
+        w.sh(&w.path(), &["init", "-q", "."]); // a parent repo that a broken one must not fall through to
+        let r = w.repo(name);
+        setup(&w, &r);
+        let s = see(&w, &r);
+        assert_eq!(
+            (s.unpushed.len(), s.state().as_str(), s.pull.is_ok()),
+            (*unpushed, *state, *can_pull),
+            "{name}"
+        );
+        assert!(!s.push.unwrap_err().explain().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn diverged_topic_and_pull_only() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    w.sh(&r, &["push", "-q"]);
+    w.sh(&r, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(
+        (counts(&see(&w, &r)), see(&w, &r).push.is_ok()),
+        ((0, 1), true)
+    );
+    w.commit(&r, "other");
+    let s = see(&w, &r);
+    assert_eq!(
+        (
+            counts(&s),
+            s.state().as_str(),
+            s.push.is_ok(),
+            s.pull.is_ok()
+        ),
+        ((1, 1), "diverged", false, false)
+    );
+
+    let t = w.repo("web");
+    w.sh(&t, &["switch", "-qc", "fix-x"]);
+    w.sh(&t, &["push", "-qu", "origin", "fix-x"]);
+    w.commit(&t, "two");
+    let s = see(&w, &t);
+    assert_eq!((s.state().as_str(), s.push.is_ok()), ("on fix-x", true));
+
+    let s = read(
+        &w.git(),
+        &Repo {
+            may_push: false,
+            ..s.repo
+        },
+    );
+    assert_eq!(
+        (
+            s.push_count(),
+            s.unpushed.len(),
+            s.state().as_str(),
+            s.pull.is_ok()
+        ),
+        (None, 1, "pull only", true)
+    );
+}
+
+#[test]
+fn a_stalled_local_read_ends_at_shutdown() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.hook(&r, "stall", "sleep 60");
+    w.sh(
+        &r,
+        &[
+            "config",
+            "core.fsmonitor",
+            r.join(".git/hooks/stall").to_str().unwrap(),
+        ],
+    );
+    let quit = Stop::default();
+    let later = quit.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        later.now()
+    });
+    let started = Instant::now();
+    read(&w.git().ending_with(&quit), &repo_at(&r));
+    assert!(
+        started.elapsed() > Duration::from_millis(900)
+            && started.elapsed() < Duration::from_secs(5)
+    );
+}
+
+#[test]
+fn a_read_that_takes_too_long_is_reported() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.hook(&r, "stall", "sleep 60");
+    w.sh(
+        &r,
+        &[
+            "config",
+            "core.fsmonitor",
+            r.join(".git/hooks/stall").to_str().unwrap(),
+        ],
+    );
+    let s = read_within(&w.git(), &repo_at(&r), Duration::from_millis(300));
+    assert_eq!(s.state().as_str(), "read failed");
+    assert_eq!(
+        s.push.unwrap_err().explain().last().unwrap().as_str(),
+        "Stopped: git took too long."
+    );
+}
+
+#[test]
+fn confusing_names_do_not_change_the_count() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    w.sh(&r, &["branch", "origin/main"]);
+    w.sh(&r, &["tag", "main"]);
+    assert_eq!(counts(&see(&w, &r)), (1, 0));
+}
+
+#[test]
+fn a_partial_clone_is_read_without_contacting_the_remote() {
+    let w = World::new();
+    w.repo("api");
+    let remote = w.path().join("remotes/example/api.git");
+    w.sh(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    let r = w.path().join("partial");
+    let url = format!("file://{}", remote.display());
+    w.sh(
+        &w.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            r.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(r.join("renamed"), "base\n\n").unwrap(); // to compare it with `base`, git needs a missing file
+    w.sh(&r, &["add", "renamed"]);
+    let contacts = tripwire(&w, &r);
+    // The option and `GIT_NO_LAZY_FETCH` both came with git 2.45.
+    if w.git()
+        .run(&r, &["--no-lazy-fetch", "version"], None)
+        .unwrap()
+        .ok()
+    {
+        let s = see(&w, &r);
+        assert_eq!((s.state().as_str(), contacts()), ("read failed", 0));
+    } else {
+        eprintln!("skipped: this git is older than 2.45 and ignores GIT_NO_LAZY_FETCH");
+    }
+    w.git()
+        .run(&r, &["status", "--porcelain=v2"], None)
+        .unwrap(); // without the setting, git asks
+    assert!(contacts() > 0);
+}
+
+#[test]
+fn odd_names_and_a_second_remote_are_read_whole() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.repo("website");
+    let url = w.path().join("remotes/example/website.git");
+    let url = url.to_str().unwrap();
+    let branch = "fix/(\u{fc}n\u{ef})-$x'\"&;%00";
+    w.sh(&r, &["remote", "add", "team/fork", url]);
+    w.sh(&r, &["switch", "-qc", branch]);
+    w.sh(&r, &["push", "-qu", "team/fork", branch]);
+    w.commit(&r, "red \u{1b}[31mtext\u{7} \u{202e}end");
+    w.sh(&r, &["tag", "release/v1"]);
+    w.sh(&r, &["tag", "release/v2,rc"]);
+    let s = see(&w, &r);
+    assert_eq!(counts(&s), (1, 0));
+    assert_eq!(s.state().as_str(), format!("on {branch}"));
+    assert_eq!(s.unpushed[0].subject.as_str(), "red [31mtext end");
+    let mut tags: Vec<_> = s.unpushed[0].tags.iter().map(Clean::as_str).collect();
+    tags.sort(); // git gives them in no promised order
+    assert_eq!(tags, ["release/v1", "release/v2,rc"]);
+    assert_eq!(s.fetch_from.as_deref(), Some("team/fork"));
+    assert_eq!(s.address, Some(RemoteAddr::parse(url)));
+    let target = s.push.unwrap();
+    assert_eq!(
+        (target.branch(), target.remote(), target.remote_branch()),
+        (branch, "team/fork", branch)
+    );
+}
+
+#[test]
+fn a_push_refspec_that_leads_to_the_upstream_is_followed() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.sh(&r, &["push", "-qu", "origin", "main:trunk"]);
+    w.commit(&r, "two");
+    let refspec = "refs/heads/main:refs/heads/trunk";
+    assert_eq!(see(&w, &r).state().as_str(), "push elsewhere");
+    w.sh(&r, &["config", "remote.origin.push", refspec]);
+    let target = see(&w, &r).push.unwrap();
+    assert_eq!((target.branch(), target.remote_branch()), ("main", "trunk"));
+}
+
+#[test]
+fn only_the_same_push_address_is_the_same_destination() {
+    let w = World::new();
+    let r = w.repo("api");
+    let target = |url: &str, push_url: &str| {
+        w.sh(&r, &["remote", "set-url", "origin", url]);
+        w.sh(&r, &["config", "remote.origin.pushurl", push_url]);
+        see(&w, &r).push.unwrap()
+    };
+    let (https, ssh) = (
+        "https://github.com/example/api.git",
+        "git@github.com:example/api",
+    );
+    let first = target(https, ssh);
+    assert_eq!(first.address().label().as_str(), "example/api");
+    w.commit(&r, "two");
+    let later = target(https, ssh);
+    assert_ne!(first.tip(), later.tip());
+    assert!(first.same_destination(&later));
+    // The same repo on GitHub, but another login or way in.
+    assert!(!first.same_destination(&target(https, https)));
+    let other_login = "https://me:tok@github.com/example/api.git";
+    assert!(!target(https, https).same_destination(&target(https, other_login)));
+}
+
+#[test]
+fn messages_on_stderr_do_not_mix_into_the_answers() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    // Recent gits warn about this value, and every git writes the trace.
+    w.sh(&r, &["config", "remote.origin.followRemoteHEAD", "bogus"]);
+    let mut env = w.env();
+    env.push(("GIT_TRACE".into(), "1".into()));
+    let git = outbox::git::Git::with_env(env);
+    assert!(!git.run(&r, &["remote"], None).unwrap().stderr.is_empty());
+    let noisy = read(&git, &repo_at(&r));
+    assert_eq!((counts(&noisy), noisy.push.is_ok()), ((1, 0), true));
+    assert_eq!(noisy, see(&w, &r));
+}
+
+#[test]
+fn an_entry_that_is_missing_says_to_fix_the_config() {
+    let w = World::new();
+    let repo = Repo {
+        may_push: false,
+        missing: true,
+        ..repo_at(&w.path().join("gone"))
+    };
+    let s = read(&w.git(), &repo);
+    assert_eq!((s.state().as_str(), s.push_count()), ("not found", None));
+    assert_eq!(
+        (&s.push, &s.pull),
+        (&Err(Block::NotFound), &Err(Block::NotFound))
+    );
+    assert!(reason(&s).contains("config"), "{}", reason(&s));
+}
+
+#[test]
+fn a_folder_git_cannot_run_in_is_reported() {
+    let w = World::new();
+    let r = w.path().join("a:b/api");
+    std::fs::create_dir_all(r.join(".git")).unwrap();
+    let s = see(&w, &r);
+    assert_eq!((s.state().as_str(), s.pull.is_ok()), ("read failed", false));
+    assert!(reason(&s).contains("contains \":\""), "{}", reason(&s));
+}
+
+#[test]
+fn a_branch_named_like_the_upstream_does_not_stand_in_for_it() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    w.sh(&r, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    // Git reads the full name of the upstream as this branch once it is gone.
+    w.sh(
+        &r,
+        &["update-ref", "refs/heads/refs/remotes/origin/main", "HEAD"],
+    );
+    let s = see(&w, &r);
+    assert_eq!((counts(&s), s.state().as_str()), ((2, 0), "no upstream"));
+}
+
+#[test]
+fn a_shallow_clone_is_read() {
+    let w = World::new();
+    let first = w.repo("api");
+    w.commit(&first, "two");
+    w.sh(&first, &["push", "-q"]);
+    let r = w.path().join("shallow");
+    let url = format!("file://{}/remotes/example/api.git", w.path().display());
+    let r_arg = r.to_str().unwrap();
+    w.sh(&w.path(), &["clone", "-q", "--depth=1", &url, r_arg]);
+    // Git marks the oldest commit "grafted" where it lists the tags.
+    let s = see(&w, &r);
+    assert_eq!((s.state().as_str(), s.recent.len()), ("", 1));
+    assert!(s.recent[0].tags.is_empty());
+}
+
+#[test]
+fn a_topic_branch_its_upstream_left_behind_is_diverged() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.sh(&r, &["switch", "-qc", "x", "--track", "origin/main"]);
+    w.commit(&r, "topic");
+    w.sh(&r, &["push", "-q", "origin", "x"]);
+    w.sh(&r, &["switch", "-q", "main"]);
+    w.commit(&r, "two");
+    w.sh(&r, &["push", "-q"]);
+    w.sh(&r, &["switch", "-q", "x"]);
+    // Its commit is on a remote branch, so nothing is unpushed, yet a pull
+    // could not fast-forward.
+    let s = see(&w, &r);
+    assert_eq!((counts(&s), s.state().as_str()), ((0, 1), "diverged"));
+    assert!(s.pull.is_err());
+}
+
+#[test]
+fn a_missing_commit_is_not_a_count_of_zero() {
+    let w = World::new();
+    let r = w.repo("api");
+    let two = w.commit(&r, "two");
+    w.commit(&r, "three");
+    let (folder, file) = two.as_str().split_at(2);
+    std::fs::remove_file(r.join(".git/objects").join(folder).join(file)).unwrap();
+    let s = see(&w, &r);
+    assert_eq!((s.state().as_str(), s.pull.is_ok()), ("read failed", false));
+    assert!(reason(&s).contains(two.as_str()), "{}", reason(&s));
+}
+
+#[test]
+fn a_remote_named_like_an_option_cannot_be_pushed() {
+    for name in ["--force", "--all", "-f"] {
+        let w = World::new();
+        let r = w.repo("api");
+        let url = w.sh(&r, &["remote", "get-url", "origin"]);
+        let fetch = format!("+refs/heads/*:refs/remotes/{name}/*");
+        w.sh(&r, &["config", &format!("remote.{name}.url"), &url]);
+        w.sh(&r, &["config", &format!("remote.{name}.fetch"), &fetch]);
+        w.sh(
+            &r,
+            &["update-ref", &format!("refs/remotes/{name}/main"), "HEAD"],
+        );
+        w.sh(&r, &["config", "branch.main.remote", name]);
+        w.commit(&r, "two");
+        let s = see(&w, &r);
+        assert_eq!(
+            (s.state().as_str(), s.push.is_ok()),
+            ("read failed", false),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_without_an_address_is_not_fetched_from() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.sh(&r, &["remote", "remove", "origin"]);
+    // Such a line in the user's own settings gives every repo an `origin`.
+    let fetch = "+refs/pull/*:refs/remotes/origin/pr/*";
+    w.sh(&r, &["config", "--global", "remote.origin.fetch", fetch]);
+    let s = see(&w, &r);
+    assert_eq!((s.push.is_ok(), s.pull.is_ok()), (false, false));
+    assert!(
+        ["no upstream", "no remote"].contains(&s.state().as_str()),
+        "{}",
+        s.state()
+    );
+    assert_eq!((s.address, s.fetch_from), (None, None));
+}

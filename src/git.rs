@@ -234,6 +234,13 @@ impl Git {
         git
     }
 
+    /// A copy that also sets this variable on every command.
+    pub(crate) fn setting(&self, name: &str, value: &str) -> Git {
+        let mut git = self.clone();
+        git.env.push((name.into(), value.into()));
+        git
+    }
+
     /// Whether any of its stops reads `Now`.
     pub fn stopped(&self) -> bool {
         self.stops.iter().any(|stop| stop.level() == StopLevel::Now)

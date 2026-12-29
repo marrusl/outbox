@@ -1,0 +1,916 @@
+//! Read one repo from local data: what is unpushed, what can be pulled, and
+//! whether it may be pushed or pulled at all.
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::discover::Repo;
+use crate::git::{CommitId, End, Git, GitOutput};
+use crate::remote::RemoteAddr;
+use crate::text::Clean;
+
+/// How long one git command in a read may take.
+pub const READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// Keeps a partial clone from fetching a missing object by itself. It came with
+/// git 2.45, and an older git ignores it.
+const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
+/// What `git remote get-url` exits with when the remote has no address.
+const NO_SUCH_REMOTE: i32 = 2;
+/// What `git rev-parse --verify` and `git show-ref --verify` exit with when
+/// there is no such ref.
+const NO_SUCH_REF: i32 = 1;
+/// The remote a fetch uses when the branch does not name one.
+const DEFAULT_REMOTE: &str = "origin";
+/// Branches that are not worth naming in the State column.
+const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+const REMOTE_REFS: &str = "refs/remotes/";
+const BRANCH_REFS: &str = "refs/heads/";
+/// How git lists a tag next to a commit.
+const TAG_MARK: &str = "tag: refs/tags/";
+/// What git lists next to the oldest commit of a shallow clone.
+const SHALLOW_MARK: &str = "grafted";
+/// Id, subject and tags, each ended by a NUL.
+const LOG_FORMAT: &str = "--format=%H%x00%s%x00%D";
+const LOG_FIELDS: usize = 3;
+/// Upstream, push destination, the upstream's remote, and its name there.
+const TRACKING_FORMAT: &str =
+    "--format=%(upstream)%00%(push)%00%(upstream:remotename)%00%(upstream:remoteref)";
+
+/// A commit in one of the lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    /// Its full id.
+    pub id: CommitId,
+    /// The first line of its message.
+    pub subject: Clean,
+    /// The names of the tags on it.
+    pub tags: Vec<Clean>,
+}
+
+/// Something git started and has not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    /// `git merge` stopped.
+    Merging,
+    /// `git rebase` or `git am` stopped.
+    Rebasing,
+    /// `git cherry-pick` stopped.
+    CherryPicking,
+    /// `git revert` stopped.
+    Reverting,
+}
+
+/// Why a repo cannot push, pull or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// An entry of the config that leads to no repo in the list.
+    NotFound,
+    /// Git could not read it, with git's own message.
+    ReadFailed(Vec<Clean>),
+    /// The branch has no commits yet.
+    NoCommits,
+    /// A merge or the like is not finished.
+    InProgress(Operation),
+    /// No branch is checked out.
+    Detached,
+    /// It has no remote.
+    NoRemote,
+    /// The branch has no upstream on a remote, or the local copy of it is gone.
+    NoUpstream,
+    /// The branch and its upstream each have commits the other lacks.
+    Diverged,
+    /// A push would not go to the upstream. Blocks only the push.
+    PushElsewhere,
+    /// The config says `push = false`. Blocks only the push.
+    PullOnly,
+}
+
+impl Block {
+    /// The State column's words.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not found",
+            Self::ReadFailed(_) => "read failed",
+            Self::NoCommits => "no commits",
+            Self::InProgress(Operation::Merging) => "merging",
+            Self::InProgress(Operation::Rebasing) => "rebasing",
+            Self::InProgress(Operation::CherryPicking) => "cherry-picking",
+            Self::InProgress(Operation::Reverting) => "reverting",
+            Self::Detached => "detached",
+            Self::NoRemote => "no remote",
+            Self::NoUpstream => "no upstream",
+            Self::Diverged => "diverged",
+            Self::PushElsewhere => "push elsewhere",
+            Self::PullOnly => "pull only",
+        }
+    }
+
+    /// A sentence or two for the right pane.
+    pub fn explain(&self) -> Vec<Clean> {
+        let text = match self {
+            Self::NotFound => {
+                "The config names this path, but it is not there or holds no repo in this list. \
+                 Correct it in the config file."
+            }
+            Self::ReadFailed(lines) => {
+                let heading = Clean::new("This repo could not be read:");
+                return [heading].into_iter().chain(lines.iter().cloned()).collect();
+            }
+            Self::NoCommits => "This branch has no commits yet.",
+            Self::InProgress(Operation::Merging) => {
+                "A merge is not finished. Finish or abort it first."
+            }
+            Self::InProgress(Operation::Rebasing) => {
+                "A rebase is not finished. Finish or abort it first."
+            }
+            Self::InProgress(Operation::CherryPicking) => {
+                "A cherry-pick is not finished. Finish or abort it first."
+            }
+            Self::InProgress(Operation::Reverting) => {
+                "A revert is not finished. Finish or abort it first."
+            }
+            Self::Detached => "No branch is checked out. Switch to a branch first.",
+            Self::NoRemote => "This repo has no remote to push to or pull from.",
+            Self::NoUpstream => {
+                "This branch has no upstream on a remote, or the local copy of it is gone. \
+                 To set one, push the branch yourself with git push -u."
+            }
+            Self::Diverged => {
+                "This branch and its upstream each have commits the other lacks. \
+                 Merge or rebase it yourself."
+            }
+            Self::PushElsewhere => {
+                "Git would push this branch to another branch or repo than its upstream. \
+                 It can be pulled here, but push it yourself."
+            }
+            Self::PullOnly => "The config says push = false for this repo, so it is only pulled.",
+        };
+        vec![Clean::new(text)]
+    }
+}
+
+/// Where a push would go and what it would send. Only `read` makes one, and
+/// only for a repo that may push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushTarget {
+    repo: Repo,
+    branch: String,
+    upstream: String,
+    remote: String,
+    remote_branch: String,
+    address: RemoteAddr,
+    /// The push address git resolved, exactly as printed. It may hold a login,
+    /// so never print it.
+    push_url: String,
+    tip: CommitId,
+}
+
+impl PushTarget {
+    /// The repo to push.
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+
+    /// The local branch, without `refs/heads/`. Untrusted text.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// The remote's name. Untrusted text.
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    /// The branch's name on the remote, without `refs/heads/`. Untrusted text.
+    pub fn remote_branch(&self) -> &str {
+        &self.remote_branch
+    }
+
+    /// Where the push goes, for people to read.
+    pub fn address(&self) -> &RemoteAddr {
+        &self.address
+    }
+
+    /// The commit to send.
+    pub fn tip(&self) -> &CommitId {
+        &self.tip
+    }
+
+    /// Whether both are the same repo and branch, with the same upstream,
+    /// remote, and exactly the same push address. The tip may differ.
+    pub fn same_destination(&self, other: &PushTarget) -> bool {
+        self.repo.path == other.repo.path
+            && self.branch == other.branch
+            && self.upstream == other.upstream
+            && self.remote == other.remote
+            && self.remote_branch == other.remote_branch
+            && self.push_url == other.push_url
+    }
+}
+
+/// A repo that may pull. Only `read` makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullTarget {
+    repo: Repo,
+    branch: String,
+    upstream: String,
+}
+
+impl PullTarget {
+    /// The repo to pull.
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+}
+
+/// What a read found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoStatus {
+    /// The repo that was read.
+    pub repo: Repo,
+    /// The branch that is checked out, if any.
+    pub branch: Option<Clean>,
+    /// How many files have uncommitted changes, new ones included.
+    pub changed: usize,
+    /// Commits the upstream lacks or, with no usable destination, on no known
+    /// remote branch. Newest first.
+    pub unpushed: Vec<Commit>,
+    /// Commits only the upstream has. Newest first.
+    pub to_pull: Vec<Commit>,
+    /// The ten latest, filled only when both lists above are empty.
+    pub recent: Vec<Commit>,
+    /// The fetch address, for links and headings.
+    pub address: Option<RemoteAddr>,
+    /// The remote a fetch would use.
+    pub fetch_from: Option<String>,
+    /// Where a push goes, or why there is none.
+    pub push: Result<PushTarget, Block>,
+    /// What a pull needs, or why there is none.
+    pub pull: Result<PullTarget, Block>,
+    /// Set by the fetch code: git's output when the last fetch failed.
+    pub fetch_failed: Option<Vec<Clean>>,
+}
+
+impl RepoStatus {
+    /// A repo nothing is known about, except why it can neither push nor pull.
+    fn blocked(repo: &Repo, block: Block) -> Self {
+        Self {
+            repo: repo.clone(),
+            branch: None,
+            changed: 0,
+            unpushed: Vec::new(),
+            to_pull: Vec::new(),
+            recent: Vec::new(),
+            address: None,
+            fetch_from: None,
+            push: Err(block.clone()),
+            pull: Err(block),
+            fetch_failed: None,
+        }
+    }
+
+    /// How many commits are unpushed. None for a `pull only` repo, whose count
+    /// is never shown, and for an entry with no repo to count in.
+    pub fn push_count(&self) -> Option<usize> {
+        self.repo.may_push.then_some(self.unpushed.len())
+    }
+
+    /// The State column: what blocks the repo or, failing that, what is worth
+    /// knowing about it. Empty if nothing is.
+    pub fn state(&self) -> Clean {
+        // A block on the pull is always one on the push too.
+        if let Err(block) = &self.pull {
+            return Clean::new(block.word());
+        }
+        if let Err(block) = &self.push {
+            return Clean::new(block.word());
+        }
+        if self.fetch_failed.is_some() {
+            return Clean::new("fetch failed");
+        }
+        match &self.branch {
+            Some(branch) if !MAIN_BRANCHES.contains(&branch.as_str()) => {
+                Clean::new(&format!("on {branch}"))
+            }
+            _ if self.changed > 0 => Clean::new(&format!("{} changed", self.changed)),
+            _ => Clean::default(),
+        }
+    }
+}
+
+/// Read a repo from local data only.
+pub fn read(git: &Git, repo: &Repo) -> RepoStatus {
+    read_within(git, repo, READ_LIMIT)
+}
+
+/// `read` with another limit, for tests.
+#[doc(hidden)]
+pub fn read_within(git: &Git, repo: &Repo, limit: Duration) -> RepoStatus {
+    // Replaced on success, so that an early end can never leave a target.
+    let mut status = RepoStatus::blocked(repo, Block::NotFound);
+    if repo.missing {
+        return status;
+    }
+    let (name, value) = NO_LAZY_FETCH;
+    let reader = Reader {
+        git: git.setting(name, value),
+        dir: &repo.path,
+        limit,
+    };
+    if let Err(ReadError(lines)) = reader.fill(&mut status) {
+        status.push = Err(Block::ReadFailed(lines.clone()));
+        status.pull = Err(Block::ReadFailed(lines));
+    }
+    status
+}
+
+/// Why a read ended early, in lines for `Block::ReadFailed`.
+#[derive(Debug, PartialEq, Eq)]
+struct ReadError(Vec<Clean>);
+
+impl ReadError {
+    fn new(line: &str) -> Self {
+        Self(vec![Clean::new(line)])
+    }
+
+    /// Output without the form it should have. Nothing is guessed from it.
+    fn unexpected(command: &str) -> Self {
+        Self::new(&format!(
+            "git {command} printed something that could not be understood."
+        ))
+    }
+
+    /// A git that did not succeed.
+    fn failed(out: &GitOutput) -> Self {
+        let mut lines = Clean::lines(&out.stderr);
+        match out.end {
+            End::TimedOut => lines.push(Clean::new("Stopped: git took too long.")),
+            End::Stopped => lines.push(Clean::new("Stopped before git was done.")),
+            End::Exited(code) if lines.is_empty() => {
+                lines.push(Clean::new(&format!("git failed with exit code {code}.")));
+            }
+            End::Exited(_) => {}
+        }
+        Self(lines)
+    }
+}
+
+/// What `git status` says about the checkout.
+#[derive(Debug, PartialEq, Eq)]
+struct Head {
+    /// None before the first commit.
+    tip: Option<CommitId>,
+    /// None when detached.
+    branch: Option<String>,
+    changed: usize,
+}
+
+/// What git's settings say about a branch. Any field may be empty.
+#[derive(Debug, PartialEq, Eq)]
+struct Tracking {
+    upstream: String,
+    push: String,
+    remote: String,
+    remote_ref: String,
+}
+
+/// A push address that was found to lead to the upstream.
+struct Destination {
+    remote_branch: String,
+    address: RemoteAddr,
+    push_url: String,
+}
+
+/// Runs the git commands of one read.
+struct Reader<'a> {
+    git: Git,
+    dir: &'a Path,
+    limit: Duration,
+}
+
+impl Reader<'_> {
+    /// Read everything into `status`. After an error it holds what was found
+    /// until then, and neither target.
+    fn fill(&self, status: &mut RepoStatus) -> Result<(), ReadError> {
+        let head = self.head()?;
+        status.branch = head.branch.as_deref().map(Clean::new);
+        status.changed = head.changed;
+
+        let remotes = self.text("remote", &["remote"])?;
+        let remotes: Vec<_> = remotes.lines().collect();
+        let tracking = match (&head.tip, &head.branch) {
+            (Some(_), Some(branch)) => Some(self.tracking(branch)?),
+            _ => None,
+        }
+        // A local branch can be an upstream too. Its remote is called ".".
+        .filter(|tracking| remotes.contains(&tracking.remote.as_str()));
+        let upstream = match &tracking {
+            Some(tracking) => self.commit_at(&tracking.upstream)?.map(|id| (tracking, id)),
+            None => None,
+        };
+
+        let remote = tracking.as_ref().map(|tracking| tracking.remote.as_str());
+        let remote = remote.or_else(|| remotes.iter().copied().find(|&r| r == DEFAULT_REMOTE));
+        if let Some(remote) = remote {
+            let address = self.fetch_address(remote, upstream.is_some())?;
+            // A remote with no address cannot be fetched from.
+            status.fetch_from = address.is_some().then(|| remote.to_owned());
+            status.address = address;
+        }
+        let destination = match (&upstream, &status.address) {
+            (Some((tracking, _)), Some(address)) => self.destination(tracking, address)?,
+            _ => None,
+        };
+        let operation = self.operation()?;
+
+        // Both ways from the upstream, even if pushes do not go there: that is
+        // what decides whether a pull can fast-forward.
+        let mut ahead = Vec::new();
+        if let Some(tip) = &head.tip {
+            let tip = tip.as_str();
+            let mut to_pull = Vec::new();
+            if let Some((_, id)) = &upstream {
+                ahead = self.log(&[&format!("{}..{tip}", id.as_str())])?;
+                to_pull = self.log(&[&format!("{tip}..{}", id.as_str())])?;
+                // Two different commits always differ in at least one direction.
+                if ahead.is_empty() && to_pull.is_empty() && tip != id.as_str() {
+                    return Err(ReadError::unexpected("log"));
+                }
+            }
+            let unpushed = if destination.is_some() {
+                ahead.clone()
+            } else {
+                self.log(&[tip, "--not", "--remotes"])?
+            };
+            if unpushed.is_empty() && to_pull.is_empty() {
+                status.recent = self.log(&["-n", "10", tip])?;
+            }
+            status.unpushed = unpushed;
+            status.to_pull = to_pull;
+        }
+
+        let diverged = !ahead.is_empty() && !status.to_pull.is_empty();
+        let tracking = upstream.map(|(tracking, _)| tracking);
+        let no_remote = remotes.is_empty();
+        let (branch, tip, tracking) = match ready(head, operation, no_remote, tracking, diverged) {
+            Ok(parts) => parts,
+            Err(block) => {
+                status.push = Err(block.clone());
+                status.pull = Err(block);
+                return Ok(());
+            }
+        };
+        status.pull = Ok(PullTarget {
+            repo: status.repo.clone(),
+            branch: branch.clone(),
+            upstream: tracking.upstream.clone(),
+        });
+        status.push = match destination {
+            _ if !status.repo.may_push => Err(Block::PullOnly),
+            None => Err(Block::PushElsewhere),
+            Some(destination) => Ok(PushTarget {
+                repo: status.repo.clone(),
+                branch,
+                upstream: tracking.upstream.clone(),
+                remote: tracking.remote.clone(),
+                remote_branch: destination.remote_branch,
+                address: destination.address,
+                push_url: destination.push_url,
+                tip,
+            }),
+        };
+        Ok(())
+    }
+
+    fn head(&self) -> Result<Head, ReadError> {
+        let out = self.output(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=normal",
+        ])?;
+        parse_status(&out).ok_or_else(|| ReadError::unexpected("status"))
+    }
+
+    fn tracking(&self, branch: &str) -> Result<Tracking, ReadError> {
+        let full_name = format!("{BRANCH_REFS}{branch}");
+        let out = self.text(
+            "for-each-ref",
+            &[
+                "-c",
+                "push.default=simple",
+                "for-each-ref",
+                TRACKING_FORMAT,
+                &full_name,
+            ],
+        )?;
+        parse_tracking(&out).ok_or_else(|| ReadError::unexpected("for-each-ref"))
+    }
+
+    /// The commit an upstream is at. None if it is not on a remote or is gone.
+    fn commit_at(&self, upstream: &str) -> Result<Option<CommitId>, ReadError> {
+        if !upstream.starts_with(REMOTE_REFS) {
+            return Ok(None);
+        }
+        // `rev-parse` alone is not enough: once this ref is gone, it takes the
+        // name for a branch called `refs/remotes/...`, if there is one.
+        let exists = self.run(&["show-ref", "--verify", "--quiet", upstream])?;
+        if exists.end == End::Exited(NO_SUCH_REF) {
+            return Ok(None);
+        }
+        succeeded(exists)?;
+        let commit = format!("{upstream}^{{commit}}");
+        let out = self.run(&["rev-parse", "--verify", "--quiet", &commit])?;
+        if out.end == End::Exited(NO_SUCH_REF) {
+            return Ok(None);
+        }
+        let unexpected = || ReadError::unexpected("rev-parse");
+        let out = String::from_utf8(succeeded(out)?).map_err(|_| unexpected())?;
+        let id = one_line(&out).and_then(CommitId::parse);
+        id.map(Some).ok_or_else(unexpected)
+    }
+
+    /// Where a remote is fetched from. None if it has no address, which is an
+    /// error if the branch needs one.
+    fn fetch_address(&self, remote: &str, needed: bool) -> Result<Option<RemoteAddr>, ReadError> {
+        let out = self.run(&["remote", "get-url", remote])?;
+        if !needed && out.end == End::Exited(NO_SUCH_REMOTE) {
+            return Ok(None);
+        }
+        let unexpected = || ReadError::unexpected("remote get-url");
+        let out = String::from_utf8(succeeded(out)?).map_err(|_| unexpected())?;
+        let url = one_line(&out).ok_or_else(unexpected)?;
+        Ok(Some(RemoteAddr::parse(url)))
+    }
+
+    /// Where a push goes, if that is the upstream, at its one address.
+    fn destination(
+        &self,
+        tracking: &Tracking,
+        fetch_address: &RemoteAddr,
+    ) -> Result<Option<Destination>, ReadError> {
+        let command = ["remote", "get-url", "--push", "--all", &tracking.remote];
+        let urls = self.text("remote get-url", &command)?;
+        let remote_branch = tracking.remote_ref.strip_prefix(BRANCH_REFS);
+        // More than one line is more than one address.
+        let (Some(push_url), Some(remote_branch)) = (one_line(&urls), remote_branch) else {
+            return Ok(None);
+        };
+        let address = RemoteAddr::parse(push_url);
+        if tracking.push != tracking.upstream || address != *fetch_address {
+            return Ok(None);
+        }
+        Ok(Some(Destination {
+            remote_branch: remote_branch.to_owned(),
+            address,
+            push_url: push_url.to_owned(),
+        }))
+    }
+
+    /// The commits this range picks, newest first.
+    fn log(&self, range: &[&str]) -> Result<Vec<Commit>, ReadError> {
+        let mut args = vec![
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--decorate=full",
+            "--decorate-refs=refs/tags/*",
+            LOG_FORMAT,
+        ];
+        args.extend(range);
+        parse_log(&self.output(&args)?).ok_or_else(|| ReadError::unexpected("log"))
+    }
+
+    /// What git has not finished here, by the files it leaves.
+    fn operation(&self) -> Result<Option<Operation>, ReadError> {
+        // Rebase first, since a rebase can leave the others too.
+        let signs = [
+            ("rebase-merge", Operation::Rebasing),
+            ("rebase-apply", Operation::Rebasing),
+            ("MERGE_HEAD", Operation::Merging),
+            ("CHERRY_PICK_HEAD", Operation::CherryPicking),
+            ("REVERT_HEAD", Operation::Reverting),
+        ];
+        let git_dir = self.dir.join(".git");
+        for (name, operation) in signs {
+            match git_dir.join(name).try_exists() {
+                Ok(true) => return Ok(Some(operation)),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(ReadError::new(&format!(
+                        "Could not look for .git/{name}: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The output of a git that has to succeed, as text. `command` names it in
+    /// the message if the output is not text.
+    fn text(&self, command: &str, args: &[&str]) -> Result<String, ReadError> {
+        String::from_utf8(self.output(args)?).map_err(|_| ReadError::unexpected(command))
+    }
+
+    /// The output of a git that has to succeed.
+    fn output(&self, args: &[&str]) -> Result<Vec<u8>, ReadError> {
+        succeeded(self.run(args)?)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<GitOutput, ReadError> {
+        self.git
+            .run(self.dir, args, Some(self.limit))
+            .map_err(|error| ReadError::new(&format!("Could not start git: {error}")))
+    }
+}
+
+/// What a push and a pull both need, or the first block that applies, in the
+/// order of `Block`.
+fn ready(
+    head: Head,
+    operation: Option<Operation>,
+    no_remote: bool,
+    upstream: Option<&Tracking>,
+    diverged: bool,
+) -> Result<(String, CommitId, &Tracking), Block> {
+    let tip = head.tip.ok_or(Block::NoCommits)?;
+    if let Some(operation) = operation {
+        return Err(Block::InProgress(operation));
+    }
+    let branch = head.branch.ok_or(Block::Detached)?;
+    if no_remote {
+        return Err(Block::NoRemote);
+    }
+    let upstream = upstream.ok_or(Block::NoUpstream)?;
+    if diverged {
+        return Err(Block::Diverged);
+    }
+    Ok((branch, tip, upstream))
+}
+
+/// The output of this git, if it succeeded.
+fn succeeded(out: GitOutput) -> Result<Vec<u8>, ReadError> {
+    if out.ok() {
+        Ok(out.stdout)
+    } else {
+        Err(ReadError::failed(&out))
+    }
+}
+
+/// The text of output that is exactly one line, and not an empty one.
+fn one_line(out: &str) -> Option<&str> {
+    let line = out.strip_suffix('\n')?;
+    (!line.is_empty() && !line.contains('\n')).then_some(line)
+}
+
+/// Reads `git status --porcelain=v2 --branch -z`. None if any of it is not of
+/// that form.
+fn parse_status(out: &[u8]) -> Option<Head> {
+    let (mut tip, mut branch, mut changed) = (None, None, 0);
+    let mut records = out.strip_suffix(b"\0")?.split(|&b| b == 0);
+    while let Some(record) = records.next() {
+        if let Some(id) = record.strip_prefix(b"# branch.oid ") {
+            let id = std::str::from_utf8(id).ok()?;
+            tip = Some(match id {
+                "(initial)" => None,
+                id => Some(CommitId::parse(id)?),
+            });
+        } else if let Some(name) = record.strip_prefix(b"# branch.head ") {
+            let name = std::str::from_utf8(name).ok()?;
+            branch = Some((name != "(detached)").then(|| name.to_owned()));
+        } else if record.starts_with(b"2 ") {
+            // A rename. Its old path is a record of its own.
+            records.next()?;
+            changed += 1;
+        } else if [b"1 ", b"u ", b"? "]
+            .iter()
+            .any(|&kind| record.starts_with(kind))
+        {
+            changed += 1;
+        } else if !record.starts_with(b"# ") {
+            return None;
+        }
+    }
+    Some(Head {
+        tip: tip?,
+        branch: branch?,
+        changed,
+    })
+}
+
+/// Reads the one line `TRACKING_FORMAT` gives. None if there is not exactly one.
+fn parse_tracking(out: &str) -> Option<Tracking> {
+    let fields: Vec<_> = one_line(out)?.split('\0').collect();
+    let [upstream, push, remote, remote_ref] = fields[..] else {
+        return None;
+    };
+    Some(Tracking {
+        upstream: upstream.to_owned(),
+        push: push.to_owned(),
+        remote: remote.to_owned(),
+        remote_ref: remote_ref.to_owned(),
+    })
+}
+
+/// Reads commits printed with `LOG_FORMAT`. None if any of it is not of that
+/// form.
+fn parse_log(out: &[u8]) -> Option<Vec<Commit>> {
+    if out.is_empty() {
+        return Some(Vec::new());
+    }
+    let fields: Vec<_> = out.strip_suffix(b"\0")?.split(|&b| b == 0).collect();
+    let commits = fields.chunks(LOG_FIELDS).map(|commit| {
+        let &[id, subject, tags] = commit else {
+            return None;
+        };
+        Some(Commit {
+            id: CommitId::parse(std::str::from_utf8(id).ok()?)?,
+            subject: Clean::new(&String::from_utf8_lossy(subject)),
+            tags: parse_tags(&String::from_utf8_lossy(tags))?,
+        })
+    });
+    commits.collect()
+}
+
+/// Reads the tags git lists next to a commit. No ref name holds a space, so
+/// the separator is safe even though a name may hold a comma.
+fn parse_tags(list: &str) -> Option<Vec<Clean>> {
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    list.split(", ")
+        .filter(|&mark| mark != SHALLOW_MARK)
+        .map(|mark| mark.strip_prefix(TAG_MARK).map(Clean::new))
+        .collect()
+}
+
+/// A repo on `main` at `https://github.com/example/<label>` that may push and
+/// pull, with this many commits waiting.
+#[cfg(test)]
+pub(crate) fn sample(label: &str, unpushed: usize, to_pull: usize) -> RepoStatus {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let commit = |position: usize| {
+        let mut hasher = DefaultHasher::new();
+        label.hash(&mut hasher);
+        let id = format!("{:016x}{position:024x}", hasher.finish());
+        Commit {
+            id: CommitId::parse(&id).unwrap(),
+            subject: Clean::new(&format!("commit {position} of {label}")),
+            tags: Vec::new(),
+        }
+    };
+    let repo = Repo {
+        path: format!("/r/{label}").into(),
+        label: Clean::new(label),
+        may_push: true,
+        missing: false,
+    };
+    let url = format!("https://github.com/example/{label}");
+    let upstream = "refs/remotes/origin/main";
+    let mut commits = (0..).map(commit);
+    let unpushed: Vec<_> = commits.by_ref().take(unpushed).collect();
+    let to_pull: Vec<_> = commits.by_ref().take(to_pull).collect();
+    let recent: Vec<_> = if unpushed.is_empty() && to_pull.is_empty() {
+        commits.take(10).collect()
+    } else {
+        Vec::new()
+    };
+    let tip = [&unpushed, &recent].into_iter().flatten().next();
+    let tip = tip.map_or_else(|| commit(usize::MAX).id, |commit| commit.id.clone());
+    RepoStatus {
+        repo: repo.clone(),
+        branch: Some(Clean::new("main")),
+        changed: 0,
+        unpushed,
+        to_pull,
+        recent,
+        address: Some(RemoteAddr::parse(&url)),
+        fetch_from: Some(DEFAULT_REMOTE.to_owned()),
+        push: Ok(PushTarget {
+            repo: repo.clone(),
+            branch: "main".to_owned(),
+            upstream: upstream.to_owned(),
+            remote: DEFAULT_REMOTE.to_owned(),
+            remote_branch: "main".to_owned(),
+            address: RemoteAddr::parse(&url),
+            push_url: url,
+            tip,
+        }),
+        pull: Ok(PullTarget {
+            repo,
+            branch: "main".to_owned(),
+            upstream: upstream.to_owned(),
+        }),
+        fetch_failed: None,
+    }
+}
+
+/// `sample`, but blocked. A block on the push alone leaves the pull allowed.
+#[cfg(test)]
+pub(crate) fn sample_blocked(label: &str, unpushed: usize, block: Block) -> RepoStatus {
+    let mut status = sample(label, unpushed, 0);
+    if !matches!(block, Block::PushElsewhere | Block::PullOnly) {
+        status.pull = Err(block.clone());
+    }
+    status.repo.may_push = !matches!(block, Block::PullOnly | Block::NotFound);
+    status.repo.missing = block == Block::NotFound;
+    status.push = Err(block);
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn the_state_shows_what_blocks_first() {
+        let topic = |mut status: RepoStatus| {
+            status.changed = 2;
+            status.branch = Some(Clean::new("fix-x"));
+            status
+        };
+        let failed = |mut status: RepoStatus| {
+            status.fetch_failed = Some(Vec::new());
+            status
+        };
+        let idle = sample("api", 0, 0);
+        assert_eq!((idle.state().as_str(), idle.recent.len()), ("", 10));
+        let blocked = |block| failed(topic(sample_blocked("api", 1, block)));
+        let cases = [
+            (blocked(Block::Diverged), "diverged", Some(1)),
+            (blocked(Block::PushElsewhere), "push elsewhere", Some(1)),
+            (blocked(Block::PullOnly), "pull only", None),
+            (failed(topic(sample("api", 1, 0))), "fetch failed", Some(1)),
+            (topic(sample("api", 1, 0)), "on fix-x", Some(1)),
+        ];
+        for (status, state, count) in cases {
+            assert_eq!(
+                (status.state().as_str(), status.push_count()),
+                (state, count)
+            );
+        }
+    }
+
+    #[test]
+    fn status_output_of_another_form_is_refused() {
+        let start = format!("# branch.oid {ID}\0# branch.head main\0");
+        let read = |rest: &str| parse_status(format!("{start}{rest}").as_bytes());
+        // Later gits may add headers, and `status.showStash` does.
+        let head = read("# stash 1\x002 R. x\0? old\0? new\0").unwrap();
+        assert_eq!((head.branch.as_deref(), head.changed), (Some("main"), 2));
+        assert_eq!(head.tip, CommitId::parse(ID));
+        for rest in ["? cut off", "2 R. no old path\0", "path\0", "\0"] {
+            assert_eq!(read(rest), None, "{rest:?}");
+        }
+        for out in [
+            "",
+            "\0",
+            "# branch.head main\0",
+            &format!("# branch.oid {ID}\0"),
+            "# branch.oid 0123\0# branch.head main\0",
+        ] {
+            assert_eq!(parse_status(out.as_bytes()), None, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn tracking_output_of_another_form_is_refused() {
+        assert!(parse_tracking("\0\0\0\n").is_some());
+        for out in [
+            "",
+            "\n",
+            "a\0b\0c\n",
+            "a\0b\0c\0d",
+            "a\0b\0c\0d\0e\n",
+            "a\0b\0c\0d\na\0b\0c\0d\n",
+        ] {
+            assert_eq!(parse_tracking(out), None, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn log_output_of_another_form_is_refused() {
+        let tags = "grafted, tag: refs/tags/v1,rc, tag: refs/tags/a/b";
+        let good = format!("{ID}\0one\0\x00{ID}\0\0{tags}\0");
+        let commits = parse_log(good.as_bytes()).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[1].tags, [Clean::new("v1,rc"), Clean::new("a/b")]);
+        assert_eq!(parse_log(b""), Some(Vec::new()));
+        for out in [
+            "\0".to_owned(),
+            "warning: x\n".to_owned(),
+            good[..good.len() - 1].to_owned(),
+            format!("{ID}\0one\0"),
+            format!("{ID}\0one\0\x00{ID}\0"),
+            "0123\0one\0\0".to_owned(),
+            format!("{ID}\0one\0refs/heads/main\0"),
+        ] {
+            assert_eq!(parse_log(out.as_bytes()), None, "{out:?}");
+        }
+    }
+}

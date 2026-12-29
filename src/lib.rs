@@ -5,4 +5,5 @@ pub mod discover;
 pub mod git;
 pub mod platform;
 pub mod remote;
+pub mod status;
 pub mod text;

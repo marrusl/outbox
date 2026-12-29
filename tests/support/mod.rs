@@ -8,7 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use outbox::discover::Repo;
 use outbox::git::{CommitId, Git};
+use outbox::text::Clean;
 
 /// Git settings for every test. No upkeep, so git leaves no process behind.
 const GIT_CONFIG: &str = "\
@@ -71,6 +73,7 @@ impl World {
     }
 
     /// work/<name>, on main, with one commit pushed to remotes/example/<name>.git.
+    /// The commit holds one file, `base`.
     pub fn repo(&self, name: &str) -> PathBuf {
         let repo = self.path().join("work").join(name);
         let remote = self.remote(name);
@@ -79,6 +82,8 @@ impl World {
         self.sh(&root, &["init", "-q", "--bare", "-b", "main", remote_arg]);
         self.sh(&root, &["init", "-q", "-b", "main", repo_arg]);
         self.sh(&repo, &["remote", "add", "origin", remote_arg]);
+        std::fs::write(repo.join("base"), "base\n").unwrap();
+        self.sh(&repo, &["add", "base"]);
         self.commit(&repo, "one");
         self.sh(&repo, &["push", "-q", "-u", "origin", "main"]);
         repo
@@ -118,6 +123,49 @@ impl World {
         self.path()
             .join("remotes/example")
             .join(format!("{name}.git"))
+    }
+}
+
+/// The repo at this path, as `discover` would list it with no rule against it.
+pub fn repo_at(path: &Path) -> Repo {
+    Repo {
+        path: path.to_owned(),
+        label: Clean::new(&path.file_name().unwrap().to_string_lossy()),
+        may_push: true,
+        missing: false,
+    }
+}
+
+/// Records every contact with this repo's remote, which still works.
+/// Returns the number of contacts since its last call.
+pub fn tripwire(w: &World, repo: &Path) -> impl Fn() -> usize {
+    let log = w.path().join("contacts");
+    for (key, service) in [
+        ("uploadpack", "upload-pack"),
+        ("receivepack", "receive-pack"),
+    ] {
+        w.hook(
+            repo,
+            key,
+            &format!("echo x >> {}\nexec git {service} \"$@\"", log.display()),
+        );
+        let script = repo.join(".git/hooks").join(key);
+        w.sh(
+            repo,
+            &[
+                "config",
+                &format!("remote.origin.{key}"),
+                script.to_str().unwrap(),
+            ],
+        );
+    }
+    move || {
+        let contacts = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        std::fs::remove_file(&log).ok();
+        contacts
     }
 }
 
