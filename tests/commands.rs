@@ -278,8 +278,8 @@ fn an_interrupt_during_the_folder_search_ends_it_at_once() {
     let names: String = (0..2000).map(|n| format!("\"/gone/{n}/api\",")).collect();
     for command in ["status", "summary"] {
         assert!(Command::new("mkfifo").arg(&c).status().unwrap().success());
-        let mut child = w
-            .command(&[command, "--config", c.to_str().unwrap()])
+        let command_line = w.command(&[command, "--config", c.to_str().unwrap()]);
+        let mut child = with_default_interrupt(&command_line)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -371,6 +371,24 @@ fn a_shared_name_without_a_verb_lists_its_matches() {
         (code(&out), text(&out).as_str(), errors(&out).as_str()),
         (2, "", want)
     );
+}
+
+/// The same command, started with the default action for SIGINT. A test run in
+/// the background of a shell inherits an ignored one, and so would the command.
+/// Perl can change that before it turns into the command; `sh` cannot.
+fn with_default_interrupt(command: &Command) -> Command {
+    let mut perl = Command::new("perl");
+    perl.args(["-e", "$SIG{INT} = 'DEFAULT'; exec @ARGV or die"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .stdin(Stdio::null());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => perl.env(name, value),
+            None => perl.env_remove(name),
+        };
+    }
+    perl
 }
 
 /// Wait until this file is there.
