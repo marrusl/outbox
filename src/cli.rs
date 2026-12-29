@@ -542,7 +542,7 @@ fn own_stdin() -> io::Result<File> {
 
 /// Drop what was typed and not read yet. Called once a question is shown,
 /// because whatever was typed by then was typed before it could be read.
-fn discard_typed() -> io::Result<()> {
+pub(crate) fn discard_typed() -> io::Result<()> {
     Ok(retry_on_intr(|| {
         tcflush(rustix::stdio::stdin(), QueueSelector::IFlush)
     })?)
@@ -611,13 +611,13 @@ fn told(report: &Report) -> String {
 }
 
 /// "2 pushed, 1 failed."
-fn total(counts: &BTreeMap<(u8, &str), usize>) -> String {
+pub(crate) fn total(counts: &BTreeMap<(u8, &str), usize>) -> String {
     let parts = counts.iter().map(|((_, word), n)| format!("{n} {word}"));
     format!("{}.\n", parts.collect::<Vec<_>>().join(", "))
 }
 
 /// Its place and its word in the total.
-fn in_total(outcome: &Outcome) -> (u8, &'static str) {
+pub(crate) fn in_total(outcome: &Outcome) -> (u8, &'static str) {
     match outcome {
         Outcome::Pushed(_) => (0, "pushed"),
         Outcome::AlreadyPushed => (1, "already pushed"),

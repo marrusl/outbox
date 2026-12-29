@@ -235,6 +235,19 @@ impl PushTarget {
     }
 }
 
+#[cfg(test)]
+impl PushTarget {
+    /// The same commit to another address and branch.
+    pub(crate) fn sent_to(self, url: &str, remote_branch: &str) -> Self {
+        Self {
+            address: RemoteAddr::parse(url),
+            push_url: url.to_owned(),
+            remote_branch: remote_branch.to_owned(),
+            ..self
+        }
+    }
+}
+
 /// A repo that may pull. Only `read` makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullTarget {
@@ -285,7 +298,7 @@ pub struct RepoStatus {
 
 impl RepoStatus {
     /// A repo nothing is known about, except why it can neither push nor pull.
-    fn blocked(repo: &Repo, block: Block) -> Self {
+    pub(crate) fn blocked(repo: &Repo, block: Block) -> Self {
         Self {
             repo: repo.clone(),
             branch: None,

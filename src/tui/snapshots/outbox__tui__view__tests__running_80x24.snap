@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(a, w, h))"
+---
+  Repo                    push pull  State
+> api                        1       pushed 54
+ *billing                   12       pushing
+ *website                    5       waiting
+  scratch                    3       no remote
+  mobile                     1    2  diverged
+  handbook                        3
+  infra                              fetch failed
+  notes
+
+
+
+
+
+
+
+
+
+
+
+
+
+Pushing 2 of 3: billing.
+enter output | esc close | o GitHub | ? help | ctrl+c stop

@@ -1,0 +1,34 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(a, w, h))"
+---
+  Repo                    push pull  State          | Output
+> api                        1       pushed 54      | api: pushed 54
+ *billing                   12       pushing        |   pre-push: checking 54 commits
+ *website                    5       waiting        |
+  scratch                    3       no remote      |   pre-push: 3 files have no license header.
+  mobile                     1    2  diverged       |   They are still pushed, but add one before
+  handbook                        3                 |   the next release.
+  infra                              fetch failed   | billing: pushing
+  notes                                             | website: waiting
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+
+Pushing 2 of 3: billing.
+enter output | esc close | o GitHub | ? help | ctrl+c stop

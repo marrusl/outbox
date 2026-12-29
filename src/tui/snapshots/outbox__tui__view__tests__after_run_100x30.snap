@@ -1,0 +1,34 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(a, w, h))"
+---
+  Repo                    push pull  State          | Output
+> api                        1       pushed 54      | api: pushed 54
+ *billing                   12       push failed    |   pre-push: checking 54 commits
+  website                            pushed 5       |
+  scratch                    3       no remote      |   pre-push: 3 files have no license header.
+  mobile                     1    2  diverged       |   They are still pushed, but add one before
+  handbook                        3                 |   the next release.
+  infra                              fetch failed   | billing: push failed
+  notes                                             |   error: failed to push some refs to 'origin'
+                                                    | website: pushed 5
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+                                                    |
+
+2 pushed, 1 failed. The failed repo is still selected: P tries again.
+space select | a all | p pull | P push | enter output | esc close | ? help

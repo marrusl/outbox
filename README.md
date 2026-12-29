@@ -5,8 +5,8 @@ or pulls them by name. You list the folders your repos live in once, and it
 finds the repos on its own. It runs on macOS and Fedora.
 
 It is at an early stage. The plain commands and the first-run setup work. On its
-own, `outbox` opens a full screen view that fetches and shows your repos and their
-commits. It cannot push or pull yet, so for now use the commands for that.
+own, `outbox` opens a full screen view that fetches, shows your repos and their
+commits, and pushes or pulls the ones you select. `?` lists its keys.
 
 ## Install
 

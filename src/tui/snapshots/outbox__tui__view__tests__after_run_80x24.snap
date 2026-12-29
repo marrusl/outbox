@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(a, w, h))"
+---
+  Repo                    push pull  State
+> api                        1       pushed 54
+ *billing                   12       push failed
+  website                            pushed 5
+  scratch                    3       no remote
+  mobile                     1    2  diverged
+  handbook                        3
+  infra                              fetch failed
+  notes
+
+
+
+
+
+
+
+
+
+
+
+
+
+2 pushed, 1 failed. The failed repo is still selected: P tries again.
+space select | a all | p pull | P push | enter output | esc close | ? help

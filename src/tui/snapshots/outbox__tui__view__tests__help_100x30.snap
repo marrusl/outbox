@@ -11,14 +11,14 @@ Space             Select or clear the highlighted repo
 a                 Select every repo; again to clear all
 p                 Pull the selected repos, or the highlighted one
 P                 Push, same rule, after confirmation
-Enter             Show the highlighted repo's commits
-Esc               Go back one step, or clear the selection. Never quits
+Enter             Show the highlighted repo's commits, or the output of a run
+Esc               Go back, or clear the selection. Never quits or stops a run
 Tab               Switch panes when two are shown
 o                 Open on GitHub: the commit if it is there, or the repo
 r                 Find repos again, fetch, refresh and re-sort
 ?                 Show or close this list
 q                 Go back one level; quit from the table
-Ctrl+C            Quit
+Ctrl+C            Stop a run, again to stop git too. With no run, quit
 
 
 

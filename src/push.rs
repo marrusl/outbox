@@ -35,6 +35,15 @@ pub struct PlanEntry {
     new: HashSet<CommitId>,
 }
 
+/// One line of a plan's list.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlanLine {
+    /// Which repo, from where to where, and how many commits.
+    Heading(String),
+    /// One of its commits.
+    Commit(String),
+}
+
 /// What a confirmation shows. Holds only repos that may push and have commits to push.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PushPlan {
@@ -122,31 +131,46 @@ impl PushPlan {
 
     /// One heading per repo, then its commits.
     pub fn body(&self) -> Vec<String> {
+        let lines = self.lines(usize::MAX).into_iter();
+        lines
+            .map(|(PlanLine::Heading(line) | PlanLine::Commit(line))| line)
+            .collect()
+    }
+
+    /// The lines of `body`. The columns of the headings only line up if every
+    /// heading then fits in this many terminal columns.
+    pub(crate) fn lines(&self, columns: usize) -> Vec<PlanLine> {
         let headings: Vec<_> = self.entries.iter().map(PlanEntry::heading).collect();
         let widest = |column: usize| {
             let widths = headings.iter().map(|heading| width(&heading[column]));
             widths.max().unwrap_or_default()
         };
         let widths = [widest(0), widest(1), widest(2)];
+        let longest = widths.iter().sum::<usize>() + 2 * width(GAP) + width(" commits");
+        let aligned = longest <= columns;
         let mut lines = Vec::new();
         for (entry, heading) in self.entries.iter().zip(&headings) {
             // By display width, which the padding of `format!` does not know.
-            let pad = |column: usize| " ".repeat(widths[column] - width(&heading[column]));
+            let pad = |column: usize| {
+                let missing = widths[column] - width(&heading[column]);
+                " ".repeat(if aligned { missing } else { 0 })
+            };
             let [label, route, count] = heading;
-            lines.push(format!(
+            lines.push(PlanLine::Heading(format!(
                 "{label}{}{GAP}{route}{}{GAP}{}{count} {}",
                 pad(0),
                 pad(1),
                 pad(2),
                 plural(entry.commits.len(), "commit")
-            ));
+            )));
             for commit in &entry.commits {
                 let mark = if entry.new.contains(&commit.id) {
                     '+'
                 } else {
                     ' '
                 };
-                lines.push(format!("{mark} {} {}", commit.id.short(), commit.subject));
+                let line = format!("{mark} {} {}", commit.id.short(), commit.subject);
+                lines.push(PlanLine::Commit(line));
             }
         }
         lines
@@ -517,6 +541,22 @@ mod tests {
         assert_eq!(plan.notes()[0], "13 new commits since the table was drawn");
         assert!(plan.has_skipped() && !plan.is_empty());
         assert!(PushPlan::new(&all[1..4], None).is_empty());
+    }
+
+    #[test]
+    fn headings_line_up_only_where_they_fit() {
+        let all = [sample("api", 1, 0), sample("bootstrap-website", 12, 0)];
+        let plan = PushPlan::new(&all, None);
+        let longest = width(&plan.body()[2]);
+        let first = |columns| match plan.lines(columns).swap_remove(0) {
+            PlanLine::Heading(line) => line,
+            line => panic!("{line:?}"),
+        };
+        assert_eq!(first(longest), plan.body()[0]);
+        assert_eq!(
+            first(longest - 1),
+            "api   main -> example/api main   1 commit"
+        );
     }
 
     /// The one push of a repo with 3 commits to push.

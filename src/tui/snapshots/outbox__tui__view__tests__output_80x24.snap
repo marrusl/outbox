@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(a, w, h))"
+---
+Output
+api: pushed 54
+  pre-push: checking 54 commits
+
+  pre-push: 3 files have no license header. They are still pushed, but add one
+  before the next release.
+billing: push failed
+  error: failed to push some refs to 'origin'
+website: pushed 5
+
+
+
+
+
+
+
+
+
+
+
+
+
+2 pushed, 1 failed. The failed repo is still selected: P tries again.
+space select | a all | p pull | P push | esc back | o GitHub | ? help

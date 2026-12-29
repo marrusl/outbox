@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::{io, thread};
 
+use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::cli::short_path;
 use crate::config::{Config, Source};
-use crate::discover::discover;
+use crate::discover::{Repo, discover};
 use crate::fetch::{fetch_all, read_all};
 use crate::git::{Git, Stop};
 use crate::platform::open_page;
+use crate::push::PushPlan;
+use crate::status::{Block, RepoStatus};
 use crate::text::Clean;
 use crate::tui::app::{Effect, Msg};
 use crate::tui::view::Empty;
@@ -25,6 +28,8 @@ pub struct Worker {
     source: Source,
     tx: Sender<Msg>,
     quit: Stop,
+    /// Stops the last run that was started.
+    run: Stop,
 }
 
 impl Worker {
@@ -36,6 +41,7 @@ impl Worker {
             source,
             tx,
             quit,
+            run: Stop::default(),
         }
     }
 
@@ -49,10 +55,35 @@ impl Worker {
                 let started = start(move || refresh(&git, &source, &tx));
                 // Without an answer the view would wait for this refresh for ever.
                 if let Err(error) = started {
-                    let why = Clean::new(&format!("Could not start a thread: {error}"));
-                    send(&self.tx, Msg::LoadFailed(why));
+                    send(&self.tx, Msg::LoadFailed(no_thread(&error)));
                 }
             }
+            Effect::Prepare {
+                ticket,
+                repos,
+                shown,
+            } => {
+                let (git, asked) = (self.git.clone(), repos.clone());
+                let started = start(move || {
+                    let plan = PushPlan::new(&read_all(&git, &repos), Some(&shown));
+                    send(&tx, Msg::Planned { ticket, plan });
+                });
+                if let Err(error) = started {
+                    let plan = unread_plan(&asked, &error);
+                    send(&self.tx, Msg::Planned { ticket, plan });
+                }
+            }
+            Effect::Run(jobs) => {
+                // A new one each time, because a stop is never taken back.
+                self.run = Stop::default();
+                let (git, stop) = (self.git.clone(), self.run.clone());
+                let repos: Vec<_> = jobs.iter().map(|job| job.repo().clone()).collect();
+                let started = start(move || run(&git, jobs, &stop, &tx));
+                if let Err(error) = started {
+                    not_started(repos, &error, &self.tx);
+                }
+            }
+            Effect::StopRun => self.run.request(),
             Effect::Open(page) => {
                 let shown = page.clone();
                 let started = start(move || {
@@ -110,5 +141,75 @@ fn where_searched(config: &Config, source: &Source) -> Empty {
     Empty {
         config: short(&source.path),
         roots: roots.map(|root| (short(&root.path), root.depth)).collect(),
+    }
+}
+
+/// Do the jobs. Sends one `Finished` for each, and then `BatchDone`.
+fn run(git: &Git, jobs: Vec<Job>, stop: &Stop, tx: &Sender<Msg>) {
+    run_batch(git, jobs, stop, &mut |event| send(tx, Msg::Batch(event)));
+    send(tx, Msg::BatchDone);
+}
+
+/// What `run` sends, when it could not be started.
+fn not_started(repos: Vec<Repo>, error: &io::Error, tx: &Sender<Msg>) {
+    for repo in repos {
+        let report = Report {
+            repo,
+            outcome: Outcome::NotStarted,
+            output: vec![no_thread(error)],
+            after: None,
+        };
+        send(tx, Msg::Batch(BatchEvent::Finished(report)));
+    }
+    send(tx, Msg::BatchDone);
+}
+
+/// The plan for repos that nothing could read. It pushes nothing and names them.
+fn unread_plan(repos: &[Repo], error: &io::Error) -> PushPlan {
+    let unread = |repo| RepoStatus::blocked(repo, Block::ReadFailed(vec![no_thread(error)]));
+    let statuses: Vec<_> = repos.iter().map(unread).collect();
+    PushPlan::new(&statuses, None)
+}
+
+fn no_thread(error: &io::Error) -> Clean {
+    Clean::new(&format!("Could not start a thread: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::status::sample;
+
+    #[test]
+    fn without_a_thread_there_is_still_an_answer() {
+        let error = io::Error::other("no room");
+        let repos = vec![sample("api", 1, 0).repo, sample("web", 1, 0).repo];
+        let plan = unread_plan(&repos, &error);
+        assert!(plan.is_empty());
+        assert_eq!(
+            plan.notes(),
+            ["Skipping api: read failed", "Skipping web: read failed"]
+        );
+        let (tx, rx) = mpsc::channel();
+        not_started(repos, &error, &tx);
+        drop(tx);
+        let mut told: Vec<PathBuf> = Vec::new();
+        let mut done = 0;
+        for msg in rx {
+            match msg {
+                Msg::Batch(BatchEvent::Finished(report)) if done == 0 => {
+                    assert_eq!(report.outcome, Outcome::NotStarted);
+                    let line = "Could not start a thread: no room";
+                    assert_eq!(report.output, [Clean::new(line)]);
+                    told.push(report.repo.path);
+                }
+                Msg::BatchDone => done += 1,
+                _ => panic!("nothing else is sent, and nothing after the end"),
+            }
+        }
+        assert_eq!((told.len(), done), (2, 1));
     }
 }

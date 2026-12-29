@@ -12,10 +12,12 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use crate::batch::{Outcome, Report};
 use crate::cli::{NAME_HEADING, no_repos};
+use crate::push::{PlanLine, PushPlan};
 use crate::status::{self, Block, Commit, RepoStatus};
 use crate::text::{Clean, cut_end, cut_middle, width, wrap};
-use crate::tui::app::{App, Row, Screen};
+use crate::tui::app::{Activity, App, Overlay, Row, Screen};
 
 /// The smallest window that can be drawn, in columns and rows.
 pub const MIN: (u16, u16) = (80, 24);
@@ -53,6 +55,29 @@ const HINT: &str = "space select | a all | p pull | P push | enter commits | o G
 const HINT_IN_COMMITS: &str =
     "space select | a all | p pull | P push | esc back | o GitHub | ? help";
 const HINT_IN_HELP: &str = "esc back";
+const HINT_WITH_OUTPUT: &str =
+    "space select | a all | p pull | P push | enter output | esc close | ? help";
+const HINT_IN_RUN: &str = "enter commits | o GitHub | ? help | ctrl+c stop";
+const HINT_IN_RUN_WITH_OUTPUT: &str = "enter output | esc close | o GitHub | ? help | ctrl+c stop";
+const HINT_IN_RUN_IN_PANE: &str = "esc back | o GitHub | ? help | ctrl+c stop";
+const HINT_PREPARING: &str = "esc cancel";
+/// In the dialog, before and after `y` counts.
+const ANSWERS_UNARMED: &str = "Esc cancel";
+const ANSWERS: &str = "y push | Esc cancel";
+
+/// Rows of the dialog besides the lines at the top and the list: a blank row on
+/// each side of the list, and the place in it with the keys.
+const DIALOG_ROWS: u16 = 3;
+/// The most rows that stay in view at the top of the dialog. If the notes need
+/// more, they scroll with the list, so that nothing is left out.
+const FIXED_NOTE_ROWS: usize = 8;
+
+/// Rows of the output pane besides its text: the title, and the place in it.
+const OUTPUT_ROWS: u16 = 2;
+/// The most rows that one line of output takes. Git and hooks can print a line
+/// of any length.
+const OUTPUT_LINE_ROWS: usize = 10;
+const INDENT: &str = "  ";
 
 /// Every key and what it does.
 const KEYS: [(&str, &str); 15] = [
@@ -63,10 +88,13 @@ const KEYS: [(&str, &str); 15] = [
     ("a", "Select every repo; again to clear all"),
     ("p", "Pull the selected repos, or the highlighted one"),
     ("P", "Push, same rule, after confirmation"),
-    ("Enter", "Show the highlighted repo's commits"),
+    (
+        "Enter",
+        "Show the highlighted repo's commits, or the output of a run",
+    ),
     (
         "Esc",
-        "Go back one step, or clear the selection. Never quits",
+        "Go back, or clear the selection. Never quits or stops a run",
     ),
     ("Tab", "Switch panes when two are shown"),
     (
@@ -76,7 +104,10 @@ const KEYS: [(&str, &str); 15] = [
     ("r", "Find repos again, fetch, refresh and re-sort"),
     ("?", "Show or close this list"),
     ("q", "Go back one level; quit from the table"),
-    ("Ctrl+C", "Quit"),
+    (
+        "Ctrl+C",
+        "Stop a run, again to stop git too. With no run, quit",
+    ),
 ];
 /// Where the second column of the keys starts.
 const ACTION_AT: usize = 18;
@@ -118,17 +149,52 @@ pub struct Empty {
     pub roots: Vec<(PathBuf, u8)>,
 }
 
+/// A line of a longer text, wrapped to the pane it is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextLine {
+    /// Names the repo that the lines below are about.
+    Heading(String),
+    /// Anything else.
+    Plain(String),
+}
+
+impl TextLine {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Heading(text) | Self::Plain(text) => text,
+        }
+    }
+
+    fn draw(&self, theme: Theme) -> Line<'static> {
+        let style = match self {
+            Self::Heading(_) => theme.paint(Color::Cyan),
+            Self::Plain(_) => Style::new(),
+        };
+        Line::styled(self.as_str().to_owned(), style)
+    }
+}
+
 /// Draw the whole screen. `empty` is shown in place of the table while there
 /// are no repos.
 pub fn draw(frame: &mut Frame, app: &App, empty: Option<&Empty>, theme: Theme) {
     let area = frame.area();
     let buffer = frame.buffer_mut();
-    if area.width < MIN.0 || area.height < MIN.1 {
+    if !fits(area.width, area.height) {
         show(
             buffer,
             area,
             plain(&wrap(TOO_SMALL, area.width.into(), area.height.into())),
         );
+        return;
+    }
+    if let Overlay::Confirm {
+        plan,
+        scroll,
+        armed,
+    } = &app.overlay
+    {
+        draw_question(buffer, area, plan, *scroll, *armed, theme);
         return;
     }
     let parts = [
@@ -158,11 +224,11 @@ pub fn draw(frame: &mut Frame, app: &App, empty: Option<&Empty>, theme: Theme) {
         let [left, _, line, _, right] = Layout::horizontal(parts).areas(body);
         draw_table(buffer, left, app, theme);
         show(buffer, line, line.rows().map(|_| Line::from("|")));
-        show(buffer, right, details(app, right, theme));
+        show(buffer, right, right_pane(app, right, theme));
     } else {
         match app.screen {
             Screen::Repos => draw_table(buffer, body, app, theme),
-            Screen::Commits => show(buffer, body, details(app, body, theme)),
+            Screen::Commits => show(buffer, body, right_pane(app, body, theme)),
         }
     }
 
@@ -171,12 +237,166 @@ pub fn draw(frame: &mut Frame, app: &App, empty: Option<&Empty>, theme: Theme) {
         lines.insert(0, String::new());
     }
     show(buffer, status, plain(&lines));
-    let keys = match app.screen {
-        _ if app.help => HINT_IN_HELP,
-        Screen::Repos => HINT,
-        Screen::Commits => HINT_IN_COMMITS,
+    show(buffer, hint, [Line::from(hint_for(app))]);
+}
+
+/// The keys that matter now.
+fn hint_for(app: &App) -> &'static str {
+    if app.help {
+        return HINT_IN_HELP;
+    }
+    if app.overlay != Overlay::None {
+        return HINT_PREPARING;
+    }
+    match (app.screen, app.running(), app.output_open) {
+        (Screen::Repos, false, false) => HINT,
+        (Screen::Repos, false, true) => HINT_WITH_OUTPUT,
+        (Screen::Commits, false, _) => HINT_IN_COMMITS,
+        (Screen::Repos, true, false) => HINT_IN_RUN,
+        (Screen::Repos, true, true) => HINT_IN_RUN_WITH_OUTPUT,
+        (Screen::Commits, true, _) => HINT_IN_RUN_IN_PANE,
+    }
+}
+
+/// Whether a window of this size can show anything.
+pub fn fits(columns: u16, rows: u16) -> bool {
+    columns >= MIN.0 && rows >= MIN.1
+}
+
+/// The question whether to push, as it is drawn: the lines that stay at the
+/// top, and the list that scrolls below them.
+fn question(plan: &PushPlan, columns: usize) -> (Vec<String>, Vec<TextLine>) {
+    let whole = |text: &String| wrap(text, columns, usize::MAX);
+    let mut top = whole(&plan.question());
+    let notes: Vec<_> = plan.notes().iter().flat_map(whole).collect();
+    let mut list = Vec::new();
+    if notes.len() <= FIXED_NOTE_ROWS {
+        top.extend(notes);
+    } else {
+        list.extend(notes.into_iter().map(TextLine::Plain));
+    }
+    for line in plan.lines(columns) {
+        match line {
+            // Whole, because it says where the commits go.
+            PlanLine::Heading(line) => list.extend(whole(&line).into_iter().map(TextLine::Heading)),
+            PlanLine::Commit(line) => list.push(TextLine::Plain(cut_end(&line, columns))),
+        }
+    }
+    (top, list)
+}
+
+/// How many lines the list of the question has in this window, and how many are
+/// shown at once.
+pub fn plan_size(plan: &PushPlan, (columns, rows): (u16, u16)) -> (usize, usize) {
+    let (top, list) = question(plan, columns.into());
+    (list.len(), list_rows(rows, top.len()))
+}
+
+fn list_rows(rows: u16, top: usize) -> usize {
+    usize::from(rows.saturating_sub(DIALOG_ROWS)).saturating_sub(top)
+}
+
+/// Draw the question over the whole window.
+fn draw_question(
+    buffer: &mut Buffer,
+    area: Rect,
+    plan: &PushPlan,
+    scroll: usize,
+    armed: bool,
+    theme: Theme,
+) {
+    let columns = usize::from(area.width);
+    let (top, list) = question(plan, columns);
+    let shown = list_rows(area.height, top.len());
+    let styled = |(at, text)| Line::styled(text, title(at == 0));
+    let mut lines: Vec<_> = top.into_iter().enumerate().map(styled).collect();
+    lines.push(Line::default());
+    let in_view = list.iter().skip(scroll).take(shown);
+    lines.extend(in_view.map(|line| line.draw(theme)));
+    show(buffer, area, lines);
+
+    let place = format!("Line {} of {}", scroll + 1, list.len());
+    let answers = if armed { ANSWERS } else { ANSWERS_UNARMED };
+    let room = columns.saturating_sub(place.len());
+    let last = area.rows().next_back().unwrap_or_default();
+    show(
+        buffer,
+        last,
+        [Line::from(format!("{place}{answers:>room$}"))],
+    );
+}
+
+/// How wide the output pane is in a window of this width.
+pub fn output_columns(columns: u16) -> usize {
+    let left = if columns >= TWO_PANES {
+        TABLE_WIDTH + GAP_WIDTH + LINE_WIDTH + GAP_WIDTH
+    } else {
+        0
     };
-    show(buffer, hint, [Line::from(keys)]);
+    usize::from(columns - left)
+}
+
+/// How many lines of output are shown at once in a window of this height.
+pub fn output_page(rows: u16) -> usize {
+    let taken = STATUS_ROWS + HINT_ROWS + OUTPUT_ROWS;
+    rows.saturating_sub(taken).into()
+}
+
+/// What became of one repo, with what git and its hooks printed below it.
+pub fn report_lines(report: &Report, columns: usize) -> Vec<TextLine> {
+    let heading = format!("{}: {}", report.repo.label, report.outcome.word());
+    let mut lines = heading_lines(&heading, columns);
+    let room = columns.saturating_sub(INDENT.len());
+    for line in &report.output {
+        let rows = wrap_start(line.as_str(), room).into_iter();
+        // `wrap` gives no row for an empty line.
+        let rows = rows.chain(line.as_str().is_empty().then(String::new));
+        lines.extend(rows.map(|row| TextLine::Plain(format!("{INDENT}{row}"))));
+    }
+    lines
+}
+
+/// A heading of the output pane.
+pub fn heading_lines(text: &str, columns: usize) -> Vec<TextLine> {
+    let rows = wrap(text, columns, OUTPUT_LINE_ROWS).into_iter();
+    rows.map(TextLine::Heading).collect()
+}
+
+/// Wrap a line of output. Only its start is looked at, because measuring all of
+/// a line of a million characters for each of its rows would take seconds.
+fn wrap_start(line: &str, columns: usize) -> Vec<String> {
+    match line.char_indices().nth(columns * OUTPUT_LINE_ROWS) {
+        Some((end, _)) => wrap(&format!("{}~", &line[..end]), columns, OUTPUT_LINE_ROWS),
+        None => wrap(line, columns, OUTPUT_LINE_ROWS),
+    }
+}
+
+/// The output of a run while that is open, or else the highlighted repo.
+fn right_pane(app: &App, area: Rect, theme: Theme) -> Vec<Line<'static>> {
+    if app.output_open {
+        output(app, area, theme)
+    } else {
+        details(app, area, theme)
+    }
+}
+
+/// What became of each repo in the run.
+fn output(app: &App, area: Rect, theme: Theme) -> Vec<Line<'static>> {
+    let (columns, page) = (
+        usize::from(area.width),
+        usize::from(area.height.saturating_sub(OUTPUT_ROWS)),
+    );
+    let total = app.output_lines().count();
+    let top = app.output_scroll;
+    let mut lines = vec![Line::styled("Output", title(app.screen == Screen::Commits))];
+    let in_view = app.output_lines().skip(top).take(page);
+    lines.extend(in_view.map(|line| line.draw(theme)));
+    if total > page {
+        lines.resize(page + 1, Line::default());
+        let place = format!("{}-{} of {total}", top + 1, (top + page).min(total));
+        lines.push(Line::from(format!("{place:>columns$}")));
+    }
+    lines
 }
 
 /// How many commits are shown at once in a window of this height, if the repo
@@ -258,7 +478,7 @@ fn draw_row(
 ) {
     let status = &row.status;
     let label = cut_middle(status.repo.label.as_str(), NAME_WIDTH);
-    let state = cut_end(status.state().as_str(), (line.width - STATE_AT).into());
+    let state = cut_end(row.state().as_str(), (line.width - STATE_AT).into());
     let push = short_count(status.push_count().unwrap_or(0));
     let pull = short_count(status.to_pull.len());
     // The name goes on top, because a name can take another number of columns
@@ -290,7 +510,11 @@ fn draw_row(
             width: line.width - STATE_AT,
             ..line
         };
-        buffer.set_style(state, state_style(status, theme));
+        let style = match &row.activity {
+            Some(activity) => activity_style(activity, theme),
+            None => state_style(status, theme),
+        };
+        buffer.set_style(state, style);
     }
 }
 
@@ -309,6 +533,17 @@ fn state_style(status: &RepoStatus, theme: Theme) -> Style {
         Err(Block::PullOnly) | Ok(_) if status.fetch_failed.is_some() => theme.paint(Color::Red),
         Err(Block::PullOnly) | Ok(_) => Style::new(),
         Err(_) => theme.paint(Color::Yellow),
+    }
+}
+
+/// The same colors for how far a repo is in a run.
+fn activity_style(activity: &Activity, theme: Theme) -> Style {
+    match activity {
+        Activity::Finished(Outcome::PushFailed | Outcome::FetchFailed | Outcome::PullFailed) => {
+            theme.paint(Color::Red)
+        }
+        Activity::Finished(outcome) if !outcome.is_done() => theme.paint(Color::Yellow),
+        _ => Style::new(),
     }
 }
 
@@ -473,11 +708,12 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
+    use crate::batch::BatchEvent;
     use crate::git::CommitId;
     use crate::remote::RemoteAddr;
     use crate::status::{Operation, sample, sample_blocked};
     use crate::tui::app::Msg;
-    use crate::tui::app::tests::{app, press};
+    use crate::tui::app::tests::{app, confirming_with, finish_with, planned, press};
 
     const PLAIN: Theme = Theme { color: false };
     const COLOR: Theme = Theme { color: true };
@@ -498,7 +734,7 @@ mod tests {
 
     /// What the event loop does with the size of the window.
     fn resize(app: &mut App, w: u16, h: u16) {
-        app.set_layout(w >= TWO_PANES, page(h));
+        app.set_window(w, h);
     }
 
     /// One line of text for each row. A wide character fills two cells, and the
@@ -1002,7 +1238,17 @@ mod tests {
         };
         let widths = [0, 1, 2, 10, 51, 53, 79, 80, 99, 100, 120, 300];
         let heights = [0, 1, 2, 10, 23, 24, 30, 100];
-        for mut a in [App::new(), app(&[]), fetching, demo(), app(&crowded())] {
+        let apps = [
+            App::new(),
+            app(&[]),
+            fetching,
+            demo(),
+            app(&crowded()),
+            confirming_with(&crowded()),
+            demo_run(false),
+            demo_run(true),
+        ];
+        for mut a in apps {
             for keys in ["g", "G", "Enter", "G", "?"] {
                 press(&mut a, keys);
                 for (w, h) in widths.iter().flat_map(|w| heights.map(|h| (*w, h))) {
@@ -1011,6 +1257,264 @@ mod tests {
                     draw_in(&a, Some(&empty), (w, h), PLAIN);
                 }
             }
+        }
+    }
+
+    /// `demo`, after `P` and with the question answerable.
+    fn demo_question() -> App {
+        let mut a = demo();
+        let statuses: Vec<_> = a.rows.iter().map(|row| row.status.clone()).collect();
+        let effects = press(&mut a, "P");
+        planned(&mut a, &effects, &statuses);
+        a.arm();
+        a
+    }
+
+    /// `demo`, in the middle of a run or after it.
+    fn demo_run(over: bool) -> App {
+        let mut a = demo_question();
+        press(&mut a, "y");
+        let hook = "pre-push: 3 files have no license header. They are still pushed, \
+                    but add one before the next release.";
+        let lines = ["pre-push: checking 54 commits", "", hook];
+        finish_with(&mut a, "api", Outcome::Pushed(54), 1, &lines);
+        a.update(Msg::Batch(BatchEvent::Started("/r/billing".into())));
+        if over {
+            let refused = ["error: failed to push some refs to 'origin'"];
+            finish_with(&mut a, "billing", Outcome::PushFailed, 12, &refused);
+            finish_with(&mut a, "website", Outcome::Pushed(5), 0, &[]);
+            a.update(Msg::BatchDone);
+        }
+        a
+    }
+
+    #[test]
+    fn screens_of_a_push() {
+        for (w, h) in [(120, 30), (100, 30), (80, 24)] {
+            let snap = |name: &str, a: &mut App| {
+                resize(a, w, h);
+                insta::assert_snapshot!(format!("{name}_{w}x{h}"), text(&screen(a, w, h)));
+            };
+            snap("question", &mut demo_question());
+            snap("running", &mut demo_run(false));
+            snap("after_run", &mut demo_run(true));
+            let mut a = demo_run(true);
+            press(&mut a, "Enter");
+            snap("output", &mut a);
+        }
+    }
+
+    #[test]
+    fn the_confirmation_scrolls_under_its_fixed_lines() {
+        let big = sample("a", 40, 0);
+        let mut a = confirming_with(&[big.clone(), sample_blocked("d", 1, Block::Diverged)]);
+        let id = |n: usize| big.unpushed[n].id.as_str()[..7].to_owned();
+        let subject = |n: usize| format!("{} commit {n} of a", id(n));
+        let mut top = 0;
+        for (keys, moves) in [("", false), ("PgDn", true), ("G", true)] {
+            if !keys.is_empty() {
+                press(&mut a, keys);
+            }
+            let seen = text(&screen(&a, 80, 24));
+            let Overlay::Confirm { scroll, .. } = &a.overlay else {
+                panic!()
+            };
+            assert_eq!(*scroll > top, moves, "{keys}");
+            top = *scroll;
+            for fixed in [
+                "Push 40 commits from 1 repo?",
+                "Skipping d: diverged",
+                &format!("Line {} of 41", top + 1),
+            ] {
+                assert!(seen.contains(fixed), "{keys}: {fixed}\n{seen}");
+            }
+            // Line 1 is the repo's heading.
+            assert_eq!(seen.contains(&subject(0)), top <= 1, "{keys}");
+            assert_eq!(seen.contains(&subject(39)), keys == "G", "{keys}");
+        }
+        // Another size keeps the page full.
+        resize(&mut a, 80, 60);
+        assert!(text(&screen(&a, 80, 60)).contains("Line 1 of 41"));
+    }
+
+    #[test]
+    fn the_question_says_when_y_counts() {
+        let mut a = demo_question();
+        let last = |a: &App| {
+            let text = text(&screen(a, 80, 24));
+            text.lines().last().unwrap().to_owned()
+        };
+        assert!(last(&a).ends_with("  y push | Esc cancel"));
+        resize(&mut a, 79, 24);
+        let small = text(&screen(&a, 79, 24));
+        assert_eq!(small.trim_end(), TOO_SMALL);
+        resize(&mut a, 80, 24);
+        let last = last(&a);
+        assert!(
+            last.ends_with("  Esc cancel") && !last.contains("push"),
+            "{last}"
+        );
+    }
+
+    fn scroll_of(app: &App) -> usize {
+        match &app.overlay {
+            Overlay::Confirm { scroll, .. } => *scroll,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_question_leaves_nothing_out() {
+        // Every line of the question, from the top to the end of its list.
+        let whole = |statuses: &[RepoStatus]| {
+            let mut a = confirming_with(statuses);
+            resize(&mut a, 80, 24);
+            let mut seen = Vec::new();
+            loop {
+                let screen = text(&screen(&a, 80, 24));
+                assert!(screen.starts_with("Push "), "{screen}");
+                assert!(screen.contains("Line ") && screen.contains("y push"));
+                seen.extend(screen.lines().map(str::to_owned));
+                let before = scroll_of(&a);
+                press(&mut a, "j");
+                if scroll_of(&a) == before {
+                    return seen;
+                }
+            }
+        };
+        // Names as long as GitHub allows, and a long branch.
+        let (owner, name) = ("o".repeat(39), "r".repeat(100));
+        let mut far = sample("api", 2, 0);
+        far.push = Ok(far.push.unwrap().sent_to(
+            &format!("https://github.com/{owner}/{name}"),
+            &"b".repeat(200),
+        ));
+        let long = "word ".repeat(100);
+        far.unpushed[0].subject = Clean::new(&long);
+        far.unpushed[1].subject = Clean::new(&"\u{65e5}".repeat(100));
+        let seen = whole(&[far]);
+        let joined = seen.concat();
+        for part in [
+            format!("{owner}/{name}"),
+            "b".repeat(200),
+            "2 commits".to_owned(),
+        ] {
+            assert!(joined.contains(&part), "{part}: {seen:#?}");
+        }
+        // A subject is cut, and says so.
+        let cut = seen.iter().filter(|line| line.ends_with('~')).count();
+        assert!(cut >= 2, "{seen:#?}");
+        // More notes than fit at the top.
+        let mut statuses = vec![sample("api", 3, 0)];
+        statuses[0].unpushed[0].tags = (0..200).map(|n| Clean::new(&format!("v{n}"))).collect();
+        for n in 0..30 {
+            statuses.push(sample_blocked(&format!("web{n}"), 1, Block::NoUpstream));
+        }
+        let seen = whole(&statuses).join("\n");
+        for n in 0..30 {
+            assert!(
+                seen.contains(&format!("Skipping web{n}: no upstream")),
+                "{seen}"
+            );
+        }
+        assert!(
+            seen.contains("v199") && seen.contains("commit 2 of api"),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn output_of_any_kind_stays_in_its_pane() {
+        let mut lines = vec![
+            "\x1b[31mred\x1b[0m\x1b[2J \u{202e}txt".to_owned(),
+            "x".repeat(1_000_000),
+            "\u{65e5}".repeat(200),
+            "\u{301}".repeat(5000),
+            String::new(),
+        ];
+        lines.extend((0..5000).map(|n| format!("line {n} {}", "word ".repeat(30))));
+        let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+        let mut a = confirming_with(&[sample("api", 1, 0), sample("web", 1, 0)]);
+        resize(&mut a, 100, 30);
+        press(&mut a, "y");
+        finish_with(&mut a, "api", Outcome::PushFailed, 1, &lines);
+        for (w, h) in [(100, 30), (80, 24), (300, 100)] {
+            resize(&mut a, w, h);
+            press(&mut a, "Enter g");
+            let first = screen(&a, w, h);
+            let seen = text(&first);
+            assert!(seen.contains("api: push failed"), "{seen}");
+            assert!(seen.contains("  [31mred[0m[2J txt"), "{seen}");
+            assert!(seen.contains("xxx~\n"), "{seen}"); // it says that it was cut
+            if w >= TWO_PANES {
+                let bar = TABLE_WIDTH + GAP_WIDTH;
+                assert!(
+                    (0..h - 3).all(|y| first[(bar, y)].symbol() == "|"),
+                    "{seen}"
+                );
+            }
+            // Every row can be reached.
+            press(&mut a, "G");
+            let seen = text(&screen(&a, w, h));
+            assert!(
+                seen.contains("line 4999") && seen.contains("web: waiting"),
+                "{seen}"
+            );
+            press(&mut a, "Esc");
+        }
+    }
+
+    #[test]
+    fn the_hints_offer_what_works() {
+        let hint = |a: &App| {
+            let text = text(&screen(a, 80, 24));
+            text.lines().last().unwrap().to_owned()
+        };
+        let mut a = demo();
+        press(&mut a, "P");
+        assert_eq!(hint(&a), HINT_PREPARING);
+        let mut a = demo_run(false);
+        for (keys, want) in [
+            ("g", HINT_IN_RUN_WITH_OUTPUT),
+            ("Enter", HINT_IN_RUN_IN_PANE),
+            ("?", HINT_IN_HELP),
+            ("Esc", HINT_IN_RUN_IN_PANE),
+            ("Esc", HINT_IN_RUN_WITH_OUTPUT),
+            ("Esc", HINT_IN_RUN),
+        ] {
+            press(&mut a, keys);
+            assert_eq!(hint(&a), want, "{keys}");
+        }
+        let mut a = demo_run(true);
+        for (keys, want) in [
+            ("g", HINT_WITH_OUTPUT),
+            ("Enter", HINT_IN_COMMITS),
+            ("Esc", HINT_WITH_OUTPUT),
+            ("Esc", HINT),
+        ] {
+            press(&mut a, keys);
+            assert_eq!(hint(&a), want, "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_run_colors_what_did_not_work() {
+        let a = demo_run(true);
+        let b = screen(&a, 120, 30);
+        assert_eq!(b[(STATE_AT, 2)].fg, Color::Red); // billing
+        assert_eq!(b[(STATE_AT, 3)].fg, Color::Reset); // website
+        // The table keeps the focus.
+        assert!(highlighted(&b).starts_with(">"));
+        assert!(!rows_with(&b, Modifier::BOLD).is_empty());
+        assert!(columns_with(&b, Modifier::BOLD).all(|x| x < TABLE_WIDTH));
+        let mut a = demo_run(true);
+        press(&mut a, "Enter");
+        let b = screen(&a, 120, 30);
+        assert!(columns_with(&b, Modifier::BOLD).all(|x| x > TABLE_WIDTH));
+        assert!(rows_with(&b, Modifier::BOLD) == [0]);
+        let plain = |c: &ratatui::buffer::Cell| c.fg == Color::Reset && c.bg == Color::Reset;
+        for a in [a, demo_question()] {
+            assert!(screen_in(&a, 120, 30, PLAIN).content().iter().all(plain));
         }
     }
 }

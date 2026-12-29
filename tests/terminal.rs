@@ -487,3 +487,259 @@ fn git_is_gone_before_the_program_is() {
     // Already gone, without a wait.
     assert!(gone(&mark));
 }
+
+/// Whether the remote has the local commits.
+fn pushed(w: &World, name: &str) -> bool {
+    let repo = w.path().join("work").join(name);
+    w.remote_tip(name, "main") == w.sh(&repo, &["rev-parse", "HEAD"])
+}
+
+/// Whether any `ESC [ ... m` sets a color.
+fn has_color_codes(raw: &str) -> bool {
+    raw.split("\x1b[").skip(1).any(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != ';');
+        let Some(end) = end.filter(|&end| rest[end..].starts_with('m')) else {
+            return false;
+        };
+        rest[..end]
+            .split(';')
+            .filter_map(|number| number.parse().ok())
+            .any(|n: u32| matches!(n, 30..=38 | 40..=48 | 90..=97 | 100..=107))
+    })
+}
+
+/// Shown in place of the last part of the question once `y` counts.
+const ARMED: &str = "y push | Esc cancel";
+
+/// Make this repo's pre-push hook leave its process id in the file returned
+/// first, and then wait until there is a file at the second path.
+fn wait_in_hook(w: &World, repo: &Path) -> (PathBuf, PathBuf) {
+    let (mark, go) = (w.path().join("pid"), w.path().join("go"));
+    let script = format!(
+        "echo $$ >{}; while ! test -e {}; do sleep 0.05; done",
+        mark.display(),
+        go.display()
+    );
+    w.hook(repo, "pre-push", &script);
+    (mark, go)
+}
+
+/// Two repos with one commit to push each, and what `wait_in_hook` gives for
+/// the first.
+fn two_to_push(w: &World) -> (PathBuf, PathBuf) {
+    let (api, web) = (w.repo("api"), w.repo("website"));
+    w.commit(&api, "two");
+    w.commit(&web, "two");
+    wait_in_hook(w, &api)
+}
+
+#[test]
+fn pushes_and_ignores_an_early_y() {
+    for env in [&[][..], &[("NO_COLOR", "1")][..]] {
+        let w = World::new();
+        let r = w.repo("api");
+        w.commit(&r, "two");
+        w.hook(&r, "pre-push", "echo hook-advice >&2");
+        let mut t = open(&w, env);
+        t.wait_screen("To push (1)");
+        t.wait_screen("P push");
+        t.send("Py");
+        t.wait_screen("Push 1 commit from 1 repo?");
+        t.wait_screen(ARMED);
+        // Long enough for a push to begin, if the early `y` had counted.
+        thread::sleep(SEVERAL_ROUNDS);
+        t.wait_screen(ARMED);
+        assert!(!pushed(&w, "api"));
+        t.send("y");
+        t.wait_screen("hook-advice");
+        assert!(pushed(&w, "api"));
+        t.wait_screen("1 pushed.");
+        assert!((0..COLS).any(|x| t.screen().cell(1, x).is_some_and(|c| c.inverse())));
+        t.send("q");
+        assert_eq!(t.exit_code(), 0);
+        assert_eq!(has_color_codes(&t.raw()), env.is_empty());
+        assert_restored(&t);
+    }
+}
+
+#[test]
+fn steady_typing_does_not_keep_the_question_from_being_answered() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("P");
+    let started = Instant::now();
+    while !t.screen().contents().contains(ARMED) {
+        assert!(started.elapsed() < Duration::from_secs(10), "never armed");
+        t.send("n");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!pushed(&w, "api"));
+    t.send("y");
+    t.wait_screen("1 pushed.");
+    assert!(pushed(&w, "api"));
+}
+
+#[test]
+fn a_question_out_of_sight_cannot_be_answered() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("P");
+    t.wait_screen(ARMED);
+    t.resize(79, 24);
+    t.wait_screen("Window too small: need 80 by 24.");
+    t.send("y");
+    thread::sleep(SEVERAL_ROUNDS);
+    t.resize(COLS, ROWS);
+    t.wait_screen("Push 1 commit from 1 repo?");
+    t.wait_screen(ARMED);
+    assert!(!pushed(&w, "api"));
+    t.send("y");
+    t.wait_screen("1 pushed.");
+    assert!(pushed(&w, "api"));
+}
+
+#[test]
+fn only_the_confirmed_commits_go_out() {
+    let w = World::new();
+    let (api, web) = (w.repo("api"), w.repo("website"));
+    let confirmed = w.commit(&api, "two");
+    w.commit(&web, "two");
+    let web_before = w.remote_tip("website", "main");
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("aP");
+    t.wait_screen(ARMED);
+    // One repo gets a commit on top, and in the other the commit is replaced.
+    w.commit(&api, "three");
+    w.sh(
+        &web,
+        &["commit", "-q", "--amend", "--allow-empty", "-m", "new"],
+    );
+    t.send("y");
+    t.wait_screen("1 pushed, 1 skipped. The unfinished repo is still selected");
+    t.wait_screen("1 newer commit stayed local.");
+    t.wait_screen("changed since you confirmed");
+    t.wait_screen("website: skipped");
+    assert_eq!(w.remote_tip("api", "main"), confirmed.as_str());
+    assert_eq!(w.remote_tip("website", "main"), web_before);
+    // The same key takes only what is left, as it is now.
+    t.send("P");
+    t.wait_screen("Push 1 commit from 1 repo?");
+    t.wait_screen(ARMED);
+    t.send("y");
+    t.wait_screen("1 pushed.");
+    assert!(pushed(&w, "website"));
+}
+
+#[test]
+fn one_ctrl_c_finishes_the_push_and_starts_no_more() {
+    let w = World::new();
+    let (mark, go) = two_to_push(&w);
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("aP");
+    t.wait_screen(ARMED);
+    t.send("y");
+    wait_until(|| started(&mark));
+    t.wait_screen("Pushing 1 of 2: api.");
+    t.send("q\x03");
+    t.wait_screen("Stopping once api is done.");
+    std::fs::write(go, "").unwrap();
+    t.wait_screen("1 pushed, 1 not started.");
+    assert!(pushed(&w, "api") && !pushed(&w, "website"));
+    // The view is still open, and with no run Ctrl+C leaves it.
+    t.send("\x03");
+    assert_eq!(t.exit_code(), 130);
+    assert_restored(&t);
+}
+
+#[test]
+fn a_second_ctrl_c_ends_git_and_not_the_view() {
+    let w = World::new();
+    let (mark, _) = two_to_push(&w);
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("aP");
+    t.wait_screen(ARMED);
+    t.send("y");
+    wait_until(|| started(&mark));
+    t.send("\x03\x03");
+    t.wait_screen("1 unknown, 1 not started.");
+    assert!(gone(&mark) && !pushed(&w, "website"));
+    t.send("q");
+    assert_eq!(t.exit_code(), 0);
+}
+
+#[test]
+fn ending_the_view_during_a_run_leaves_no_git_behind() {
+    let hang_up = |t: &mut Term| t.hang_up();
+    let terminate = |t: &mut Term| t.signal(Signal::TERM);
+    let interrupt = |t: &mut Term| t.signal(Signal::INT);
+    for end in [hang_up as fn(&mut Term), terminate, interrupt] {
+        let w = World::new();
+        let (mark, _) = two_to_push(&w);
+        let mut t = open(&w, &[]);
+        t.wait_screen("To push (1)");
+        t.send("aP");
+        t.wait_screen(ARMED);
+        t.send("y");
+        wait_until(|| started(&mark));
+        end(&mut t);
+        assert_eq!(t.exit_code(), 130);
+        assert!(gone(&mark));
+        assert!(!pushed(&w, "website"));
+    }
+}
+
+#[test]
+fn a_pull_waits_for_the_opening_fetch() {
+    let w = World::new();
+    let r = behind(&w, "api", "theirs");
+    // The first fetch waits, and leaves a file behind. A second one at the same
+    // time would find that file.
+    let (mark, go) = (w.path().join("pid"), w.path().join("go"));
+    let script = format!(
+        "if test -e {mark}; then echo two at once >&2; exit 1; fi; echo $$ >{mark}; \
+         while ! test -e {go}; do sleep 0.05; done; rm {mark}; exec git-upload-pack",
+        mark = mark.display(),
+        go = go.display()
+    );
+    w.sh(&r, &["config", "remote.origin.uploadpack", &script]);
+    let mut t = open(&w, &[]);
+    wait_until(|| started(&mark));
+    t.wait_screen("api");
+    t.send("p");
+    t.wait_screen("Waiting for the fetch to end.");
+    std::fs::write(go, "").unwrap();
+    t.wait_screen("1 pulled.");
+    t.wait_screen("api: pulled 1");
+    assert!(r.join("theirs").exists());
+    t.send("q");
+    assert_eq!(t.exit_code(), 0);
+}
+
+#[test]
+fn hook_output_cannot_draw_on_the_screen() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    w.hook(
+        &r,
+        "pre-push",
+        "printf '\\033[2J\\033[1;1Hgotcha\\033]0;title\\007\\n' >&2",
+    );
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("P");
+    t.wait_screen(ARMED);
+    t.send("y");
+    t.wait_screen("[2J[1;1Hgotcha]0;title");
+    t.wait_screen("api: pushed 1");
+    assert!(t.screen().contents().starts_with("  Repo"));
+}
