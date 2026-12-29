@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::discover::Repo;
 use crate::git::{CommitId, End, Git, GitOutput};
 use crate::remote::RemoteAddr;
-use crate::text::Clean;
+use crate::text::{Clean, HIDDEN};
 
 /// How long one git command in a read may take.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -160,7 +160,7 @@ impl Block {
 
 /// Where a push would go and what it would send. Only `read` makes one, and
 /// only for a repo that may push.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PushTarget {
     repo: Repo,
     branch: String,
@@ -172,6 +172,22 @@ pub struct PushTarget {
     /// so never print it.
     push_url: String,
     tip: CommitId,
+}
+
+/// Written by hand, because `push_url` may hold a login.
+impl std::fmt::Debug for PushTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushTarget")
+            .field("repo", &self.repo)
+            .field("branch", &self.branch)
+            .field("upstream", &self.upstream)
+            .field("remote", &self.remote)
+            .field("remote_branch", &self.remote_branch)
+            .field("address", &self.address)
+            .field("push_url", &HIDDEN)
+            .field("tip", &self.tip)
+            .finish()
+    }
 }
 
 impl PushTarget {

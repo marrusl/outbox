@@ -9,7 +9,7 @@ const GITHUB_HOST: &str = "github.com";
 const HOST_SCHEMES: [&str; 6] = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
 
 /// Where a remote points.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RemoteAddr {
     /// A repo on a host. The login, if the address had one, is not kept.
     Hosted {
@@ -23,6 +23,24 @@ pub enum RemoteAddr {
     /// Anything not of the form host/owner/repo, such as a local path. Kept as
     /// written, so it may hold a login: print it through `label`.
     Other(String),
+}
+
+/// Written by hand, because `Other` may hold a login.
+impl std::fmt::Debug for RemoteAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hosted { host, owner, repo } => f
+                .debug_struct("Hosted")
+                .field("host", host)
+                .field("owner", owner)
+                .field("repo", repo)
+                .finish(),
+            Self::Other(_) => f
+                .debug_tuple("Other")
+                .field(&self.label().as_str())
+                .finish(),
+        }
+    }
 }
 
 impl RemoteAddr {

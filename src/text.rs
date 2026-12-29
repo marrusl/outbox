@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 /// What follows the scheme in an address. A login comes right after it.
 const AFTER_SCHEME: &str = "://";
 /// Stands for part of an address that may hold a password.
-const HIDDEN: &str = "***";
+pub(crate) const HIDDEN: &str = "***";
 /// Stands where `cut_end` or `cut_middle` left something out.
 const CUT_MARK: &str = "~";
 

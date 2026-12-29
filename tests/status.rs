@@ -646,3 +646,23 @@ fn a_rewritten_history_does_not_hide_what_a_push_would_send() {
         assert_eq!(listed, ids, "{name}");
     }
 }
+
+#[test]
+fn debug_text_holds_no_login() {
+    for (place, label) in [
+        ("github.com/example/api.git", "example/api"), // `Hosted`
+        ("host.invalid/group/sub/api", "host.invalid/group/sub/api"), // `Other`
+    ] {
+        let w = World::new();
+        let r = w.repo("api");
+        let url = format!("https://someone:s3cret@{place}");
+        w.sh(&r, &["remote", "set-url", "origin", &url]);
+        let s = see(&w, &r);
+        let address = s.push.as_ref().unwrap().address().label();
+        assert!(address.as_str().ends_with(label), "{address}");
+        for text in [format!("{s:?}"), format!("{s:#?}")] {
+            let hidden = !text.contains("someone") && !text.contains("s3cret");
+            assert!(hidden && text.contains("***"), "{text}");
+        }
+    }
+}
