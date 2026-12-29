@@ -289,8 +289,9 @@ fn read_events() -> io::Result<Events> {
     let current = Arc::clone(&reads);
     thread::Builder::new().spawn(move || {
         loop {
-            // Before the read, so that a read with this number found nothing that
-            // was typed before the round began.
+            // Before the read, so that a read with this number began after the
+            // terminal was emptied for the round. It can still return a key that
+            // Crossterm decoded earlier, but not a new size before that key.
             let read = current.load(Ordering::SeqCst);
             let event = event::read();
             let failed = event.is_err();
