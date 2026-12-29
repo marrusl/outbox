@@ -378,7 +378,14 @@ fn an_interrupt_during_the_folder_search_ends_it_at_once() {
             .unwrap();
         let started = Instant::now();
         while accessed() == before {
-            assert!(started.elapsed() < CONFIG_WAIT, "{command} read no config");
+            if started.elapsed() > CONFIG_WAIT {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!(
+                    "no sign that {command} read the config: it did not, or this \
+                     filesystem keeps no access times (mounted with noatime)"
+                );
+            }
             thread::sleep(Duration::from_millis(10));
         }
         thread::sleep(Duration::from_millis(300));
