@@ -3,19 +3,21 @@
 mod support;
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use outbox::git::{End, Git, Stop, StopLevel, own_session};
-use support::World;
+use support::{World, executable};
 
-/// Tells `print_top_level` which folder to look at.
+/// Tells `print_folders` which folder to look at.
 const HELPER_DIR: &str = "OUTBOX_TEST_DIR";
 /// Marks the helper's answer among the test runner's own output.
-const HELPER_ANSWER: &str = "top-level: ";
+const HELPER_ANSWER: &str = "folder: ";
 
 #[test]
 fn a_child_cannot_reach_the_terminal_or_read_input() {
@@ -43,10 +45,10 @@ fn an_inherited_git_dir_is_ignored() {
     let (a, b) = (w.repo("api"), w.repo("website"));
     let mut env = w.env();
     env.push(("GIT_DIR".into(), b.join(".git").into()));
-    // With GIT_DIR alone, git calls the folder it is in the top, which hides the mistake.
     env.push(("GIT_WORK_TREE".into(), b.into()));
-    // The variable is set on the parent process, so this runs a helper process: see below.
-    assert_eq!(top_level_seen_by_child(&env, &a), a);
+    // The variables are set on the parent process, so this runs a helper process: see below.
+    let git_dir = a.join(".git");
+    assert_eq!(folders_seen_by_child(&env, &a), [a, git_dir]);
 }
 
 #[test]
@@ -120,13 +122,60 @@ fn stopping_ends_the_whole_group_even_if_term_is_ignored() {
     assert_eq!(out.end, End::Stopped);
     let pid = std::fs::read_to_string(pid_file).unwrap();
     thread::sleep(Duration::from_millis(200));
-    assert!(
-        !Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
-            .unwrap()
-            .success()
+    let probe = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(!probe.status.success());
+}
+
+#[test]
+fn a_git_that_finishes_while_being_stopped_counts_as_finished() {
+    let w = World::new();
+    let (bin, ready) = (w.path().join("bin"), w.path().join("ready"));
+    std::fs::create_dir(&bin).unwrap();
+    // A stand-in for git that is always just about to finish when TERM comes.
+    let script = format!(
+        "#!/bin/sh\ntrap 'exit 0' TERM\nsleep 60 &\necho >'{}'\nwait\n",
+        ready.display()
     );
+    executable(&bin.join("git"), &script);
+    let mut env = w.env();
+    env.push((
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", bin.display()).into(),
+    ));
+
+    let stop = Stop::default();
+    let later = stop.clone();
+    thread::spawn(move || {
+        while !ready.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        later.now()
+    });
+    let out = Git::with_env(env)
+        .ending_with(&stop)
+        .run(&w.path(), &[], Some(Duration::from_secs(10)))
+        .unwrap();
+    assert!(stop.level() == StopLevel::Now);
+    assert_eq!(out.end, End::Exited(0));
+}
+
+#[test]
+fn a_colon_in_the_parent_path_is_refused() {
+    let w = World::new();
+    let outer = w.repo("api");
+    let broken = outer.join("a:b").join("website");
+    std::fs::create_dir_all(broken.join(".git")).unwrap();
+    let link = w.path().join("link");
+    symlink(&broken, &link).unwrap();
+    for dir in [broken, link] {
+        let result = w.git().run(&dir, &["rev-parse", "--show-toplevel"], None);
+        let error = result.expect_err("git climbed out to the enclosing repo");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("\":\""), "{error}");
+    }
 }
 
 #[test]
@@ -162,28 +211,30 @@ fn stop_levels() {
     assert_eq!(s.level(), StopLevel::Now);
 }
 
-/// What git names as the top folder of `dir`, asked by a process that has `env`
-/// in its own environment.
-fn top_level_seen_by_child(env: &[(OsString, OsString)], dir: &Path) -> PathBuf {
+/// The top folder and the git folder that git names for `dir`, asked by a
+/// process that has `env` in its own environment.
+fn folders_seen_by_child(env: &[(OsString, OsString)], dir: &Path) -> Vec<PathBuf> {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--ignored", "--nocapture", "print_top_level"])
+        .args(["--exact", "--ignored", "--nocapture", "print_folders"])
         .envs(env.iter().cloned())
         .env(HELPER_DIR, dir)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
-    let answer = text.lines().find_map(|l| l.strip_prefix(HELPER_ANSWER));
-    answer.unwrap().into()
+    let answers = text.lines().filter_map(|l| l.strip_prefix(HELPER_ANSWER));
+    answers.map(PathBuf::from).collect()
 }
 
 #[test]
 #[ignore = "a helper process for an_inherited_git_dir_is_ignored"]
-fn print_top_level() {
+fn print_folders() {
     let dir = std::env::var_os(HELPER_DIR).expect("only another test runs this");
-    let out = Git::default()
-        .run(Path::new(&dir), &["rev-parse", "--show-toplevel"], None)
-        .unwrap();
+    let args = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
+    let out = Git::default().run(Path::new(&dir), &args, None).unwrap();
     // The runner may have left its own line unfinished.
-    println!("\n{HELPER_ANSWER}{}", String::from_utf8_lossy(&out.stdout));
+    println!();
+    for folder in String::from_utf8_lossy(&out.stdout).lines() {
+        println!("{HELPER_ANSWER}{folder}");
+    }
 }

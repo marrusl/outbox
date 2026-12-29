@@ -2,12 +2,13 @@
 //! and how it is stopped.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
+use std::io::{Error, ErrorKind, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -167,9 +168,14 @@ impl Stop {
 }
 
 /// How a command ended.
+///
+/// A command that was stopped or timed out may already have done its work: a
+/// push can reach the remote just before it is ended. Neither value means that
+/// nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// By itself, with this exit code, or -1 if a signal ended it.
+    /// By itself, with this exit code, or -1 if a signal ended it. A command
+    /// that still finished with success while it was being ended counts too.
     Exited(i32),
     /// It ran past its time limit and was stopped.
     TimedOut,
@@ -225,24 +231,30 @@ impl Git {
     }
 
     /// Run git in `dir` and wait for it. An error means git could not be
-    /// started or watched; a git that ran and failed is a `GitOutput`.
+    /// started or watched; a git that ran and failed is a `GitOutput`. The time
+    /// limit includes any wait for other gits to start.
+    ///
+    /// A folder whose real parent path contains `:` is refused with
+    /// `InvalidInput`, because git could not be kept inside it.
     pub fn run(
         &self,
         dir: &Path,
         args: &[&str],
         limit: Option<Duration>,
     ) -> std::io::Result<GitOutput> {
-        if self.stopped() {
-            return Ok(GitOutput {
-                end: End::Stopped,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            });
-        }
         let started = Instant::now();
-        let mut command = self.command(dir, args);
+        let mut command = self.command(dir, args)?;
         let mut child = {
-            let _starting = lock(&STARTING);
+            let _starting = match self.wait_to_start(started, limit) {
+                Ok(guard) => guard,
+                Err(end) => {
+                    return Ok(GitOutput {
+                        end,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+            };
             command.spawn()?
         };
         let result = self.watch(&mut child, started, limit);
@@ -253,7 +265,41 @@ impl Git {
         result
     }
 
-    fn command(&self, dir: &Path, args: &[&str]) -> Command {
+    /// Take the turn to start a git, or say why there is no longer a reason to.
+    fn wait_to_start(
+        &self,
+        started: Instant,
+        limit: Option<Duration>,
+    ) -> Result<MutexGuard<'static, ()>, End> {
+        loop {
+            let turn = match STARTING.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            // After the try, so that a turn is never used without a fresh look.
+            if let Some(end) = self.cut_short(started, limit) {
+                return Err(end);
+            }
+            if let Some(guard) = turn {
+                return Ok(guard);
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Why a command that began at `started` should end now, if it should.
+    fn cut_short(&self, started: Instant, limit: Option<Duration>) -> Option<End> {
+        if self.stopped() {
+            Some(End::Stopped)
+        } else if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            Some(End::TimedOut)
+        } else {
+            None
+        }
+    }
+
+    fn command(&self, dir: &Path, args: &[&str]) -> std::io::Result<Command> {
         let mut command = Command::new("git");
         command
             .arg("-C")
@@ -271,11 +317,19 @@ impl Git {
         // parent has to be the real one too, not the parent of a symlink.
         let real_dir = dir.canonicalize();
         if let Some(parent) = real_dir.as_deref().unwrap_or(dir).parent() {
+            // The variable is a list separated by colons, with no way to quote one.
+            if parent.as_os_str().as_bytes().contains(&b':') {
+                let problem = format!(
+                    "cannot run git in {}: the path of its parent folder contains \":\"",
+                    dir.display()
+                );
+                return Err(Error::new(ErrorKind::InvalidInput, problem));
+            }
             command.env("GIT_CEILING_DIRECTORIES", parent);
         }
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
         own_session(&mut command);
-        command
+        Ok(command)
     }
 
     /// Wait for the child to end, or end it. The child is reaped unless this
@@ -292,16 +346,13 @@ impl Git {
             if let Some(status) = child.try_wait()? {
                 break exited(status);
             }
-            let cut_short = if self.stopped() {
-                Some(End::Stopped)
-            } else if limit.is_some_and(|limit| started.elapsed() >= limit) {
-                Some(End::TimedOut)
-            } else {
-                None
-            };
-            if let Some(end) = cut_short {
-                stop_group(child)?;
-                break end;
+            if let Some(end) = self.cut_short(started, limit) {
+                let status = stop_group(child)?;
+                break if status.success() {
+                    exited(status)
+                } else {
+                    end
+                };
             }
             thread::sleep(POLL);
         };
@@ -338,14 +389,18 @@ pub fn own_session(command: &mut Command) {
 }
 
 /// End everything in the child's group and reap the child: TERM first, then
-/// KILL for whatever is left after `KILL_AFTER`.
-fn stop_group(child: &mut Child) -> std::io::Result<()> {
+/// KILL for whatever is left after `KILL_AFTER`. Returns how the child ended.
+fn stop_group(child: &mut Child) -> std::io::Result<ExitStatus> {
     let group = Pid::from_child(child);
     // Signals can fail only because the group is already gone.
     let _ = kill_process_group(group, Signal::TERM);
     let deadline = Instant::now() + KILL_AFTER;
     loop {
-        // Reap first: on Linux a dead, unreaped child still counts as a member.
+        // Reap the child before looking at its group. On Linux a dead, unreaped
+        // child still counts as a member, so every stop would last the full
+        // KILL_AFTER. Reaping does not free the group's id for reuse: it stays
+        // taken while any member lives. Once the last one is gone the next look
+        // is at most one POLL away, too soon for the id to come round again.
         let _ = child.try_wait();
         // Any error means the group is gone: macOS answers EPERM, not ESRCH,
         // for a group of dead processes.
@@ -358,7 +413,7 @@ fn stop_group(child: &mut Child) -> std::io::Result<()> {
         }
         thread::sleep(POLL);
     }
-    child.wait().map(drop)
+    child.wait()
 }
 
 /// Reads one pipe on its own thread, so that a pipe someone keeps open cannot
@@ -412,7 +467,42 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    #[test]
+    fn a_git_waiting_to_start_can_be_stopped_or_time_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().as_os_str();
+        let git = Git::with_env(vec![
+            ("HOME".into(), home.into()),
+            ("GIT_CONFIG_GLOBAL".into(), dir.path().join("none").into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+        ]);
+        let stop = Stop::default();
+        let short = Some(Duration::from_millis(50));
+        let cases = [
+            (git.ending_with(&stop), None, End::Stopped),
+            (git, short, End::TimedOut),
+        ];
+
+        let starting = lock(&STARTING);
+        for (git, limit, expected) in cases {
+            let (sender, receiver) = mpsc::channel();
+            let path = dir.path().to_owned();
+            thread::spawn(move || sender.send(git.run(&path, &["init", "-q", "made"], limit)));
+            thread::sleep(POLL * 3);
+            stop.now();
+            let out = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("still waiting to start");
+            assert_eq!(out.unwrap().end, expected);
+        }
+        drop(starting);
+        assert!(!dir.path().join("made").exists());
+    }
 
     #[test]
     fn a_commit_id_is_a_full_lowercase_hash() {
