@@ -574,12 +574,31 @@ fn steady_typing_does_not_keep_the_question_from_being_answered() {
     while !t.screen().contents().contains(ARMED) {
         assert!(started.elapsed() < Duration::from_secs(10), "never armed");
         t.send("n");
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
     assert!(!pushed(&w, "api"));
     t.send("y");
     t.wait_screen("1 pushed.");
     assert!(pushed(&w, "api"));
+}
+
+#[test]
+fn a_signal_ends_the_view_in_a_flood_of_keys_at_a_question() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("P");
+    t.wait_screen("Push 1 commit from 1 repo?");
+    // More than the view gets through at once.
+    for _ in 0..200 {
+        t.send(&"n".repeat(100));
+    }
+    t.signal(Signal::TERM);
+    assert_eq!(t.exit_code(), 130);
+    assert!(!pushed(&w, "api"));
+    assert_restored(&t);
 }
 
 #[test]

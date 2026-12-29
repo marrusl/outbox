@@ -8,6 +8,7 @@ pub mod worker;
 use std::io::{self, stdout};
 use std::mem::ManuallyDrop;
 use std::panic;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -21,6 +22,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::{DefaultTerminal, Frame, Terminal};
+use rustix::process::{Signal, getpid, kill_process};
 
 use crate::cli::{DONE, INTERRUPTED, discard_typed};
 use crate::config::Source;
@@ -31,12 +33,9 @@ use worker::Worker;
 
 /// How long the loop waits for a key before it looks for results and signals.
 const KEY_WAIT: Duration = Duration::from_millis(50);
-/// How long a push question is on the screen before `y` answers it.
-///
-/// Emptying the queues does not catch every key that was typed before the
-/// question was there: the thread that reads keys can hold one that it has not
-/// passed on yet, and Crossterm can hold more. Each of them arrives within this
-/// time and is dropped.
+/// How long a push question is on the screen before `y` can answer it. For the
+/// person who types just as it appears. Keys from before are kept out by
+/// `Question`, however late they arrive.
 const ARM_AFTER: Duration = Duration::from_millis(250);
 
 /// Open the full screen view. Returns the exit code.
@@ -106,22 +105,18 @@ fn follow(
             changed = false;
             question.drawn(app.needs_arming(), Instant::now());
         }
-        if question.is_due(Instant::now()) {
-            discard_typed()?;
-            if let Some(code) = take_until_armed(&mut app, &events, worker)? {
-                return Ok(code);
-            }
-            // Drawn again before the next key, because the question now says
-            // that `y` counts.
-            changed = true;
-            continue;
+        if question.needs_wake(Instant::now(), &events.reads, discard_typed)? {
+            wake_reader()?;
         }
-        match events.recv_timeout(KEY_WAIT) {
-            Ok(event) => {
-                changed = true;
-                if let Some(code) = take(event, &mut app, worker)? {
+        match events.inputs.recv_timeout(KEY_WAIT) {
+            Ok(input) => {
+                let dropped = app.needs_arming() && matches!(input.event, Ok(Event::Key(_)));
+                if let Some(code) = take(input, &mut app, worker, &mut question, discard_typed)? {
                     return Ok(code);
                 }
+                // A dropped key changed nothing. Without a drawing for each,
+                // this keeps up with input that never pauses.
+                changed |= !(dropped && app.needs_arming());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -131,52 +126,128 @@ fn follow(
     }
 }
 
-/// Since when a question that `y` does not answer yet is on the screen.
+/// How far a question on the screen is from being answered by `y`.
+///
+/// No key that was typed before the question was drawn may answer it. Waiting
+/// and emptying the queues cannot ensure that: the thread that reads keys can
+/// hold one for any length of time, and Crossterm can hold more behind it. So
+/// once `ARM_AFTER` is over, what the terminal holds is thrown away, a new round
+/// of reads begins, and the reader is woken with a signal that Crossterm
+/// reports as a new size. Only a new size from a read of that round arms the
+/// question.
+///
+/// This relies on Crossterm 0.29: `try_read` in its
+/// `src/event/source/unix/mio.rs` first returns every key it has decoded, and
+/// looks at the signal only when none is left. So all that was read before the
+/// round began is in front of that new size, and is dropped.
 #[derive(Default)]
-struct Question(Option<Instant>);
+struct Question {
+    /// When it was first drawn. None if there is none or it is armed.
+    since: Option<Instant>,
+    round: Option<Round>,
+}
+
+/// The reads of which one has to report a new size.
+struct Round {
+    number: u64,
+    /// When the reader was last woken for it. None if it has to be now.
+    woken: Option<Instant>,
+}
 
 impl Question {
     /// Call after each drawing. Only the first one of a question counts, so
-    /// that keys, which cause more, cannot put the answer off for ever.
+    /// that what causes more cannot put the answer off for ever.
     fn drawn(&mut self, unarmed: bool, now: Instant) {
-        self.0 = unarmed.then(|| self.0.unwrap_or(now));
-    }
-
-    /// Whether it has been there for long enough.
-    fn is_due(&self, now: Instant) -> bool {
-        self.0
-            .is_some_and(|since| now.duration_since(since) >= ARM_AFTER)
-    }
-}
-
-/// Use up the keys that wait, none of which can be a yes, and arm the question.
-/// If one of them closes it, the rest stay for what is shown next. Returns the
-/// exit code if one of them ends the view.
-fn take_until_armed(
-    app: &mut App,
-    events: &Receiver<io::Result<Event>>,
-    worker: &mut Worker,
-) -> io::Result<Option<u8>> {
-    while app.needs_arming() {
-        let Ok(event) = events.try_recv() else {
-            app.arm();
-            break;
-        };
-        if let Some(code) = take(event, app, worker)? {
-            return Ok(Some(code));
+        if unarmed {
+            self.since.get_or_insert(now);
+        } else {
+            *self = Self::default();
         }
     }
-    Ok(None)
+
+    /// Whether to wake the reader now. Begins the round once it is time.
+    ///
+    /// The reader is woken again and again: a read that began before the round
+    /// uses up a signal, and Crossterm can miss one that comes with a key.
+    fn needs_wake(
+        &mut self,
+        now: Instant,
+        reads: &AtomicU64,
+        discard: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let long_enough = |since| now.duration_since(since) >= ARM_AFTER;
+        if !self.since.is_some_and(long_enough) {
+            return Ok(false);
+        }
+        let round = match &mut self.round {
+            Some(round) => round,
+            None => {
+                // In this order, or a read of the new round could find a key
+                // that should be thrown away.
+                discard()?;
+                self.round.insert(Round {
+                    number: reads.fetch_add(1, Ordering::SeqCst) + 1,
+                    woken: None,
+                })
+            }
+        };
+        let recent = |woken| now.duration_since(woken) < KEY_WAIT;
+        if round.woken.is_some_and(recent) {
+            return Ok(false);
+        }
+        round.woken = Some(now);
+        Ok(true)
+    }
+
+    /// Whether a new size from this read shows that no older key is left.
+    fn is_settled_by(&mut self, read: u64) -> bool {
+        let Some(round) = &mut self.round else {
+            return false;
+        };
+        if read != round.number {
+            round.woken = None;
+        }
+        read == round.number
+    }
 }
 
-/// Act on one event. Returns the exit code if it ends the view.
-fn take(event: io::Result<Event>, app: &mut App, worker: &mut Worker) -> io::Result<Option<u8>> {
-    Ok(match event? {
-        Event::Key(key) => act(app.update(Msg::Key(key)), worker),
-        // A new size only needs a drawing. Mouse, focus and paste events are
-        // never asked for.
-        _ => None,
-    })
+/// Make the reader report a new size, although it is the same one.
+fn wake_reader() -> io::Result<()> {
+    Ok(kill_process(getpid(), Signal::WINCH)?)
+}
+
+/// Act on one input. Returns the exit code if it ends the view.
+fn take(
+    input: Input,
+    app: &mut App,
+    worker: &mut Worker,
+    question: &mut Question,
+    discard: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<u8>> {
+    let mut code = None;
+    match input.event? {
+        Event::Key(key) => code = act(app.update(Msg::Key(key)), worker),
+        Event::Resize(columns, rows) => {
+            // At once and not only with the next drawing, which would miss that
+            // the window was too small for a moment.
+            app.set_window(columns, rows);
+            if app.needs_arming() && question.is_settled_by(input.read) {
+                // Works around Crossterm 0.29, which can report a new size and
+                // forget that there also was a key. It then finds that key only
+                // together with the next one, which is too late to drop it.
+                discard()?;
+                app.arm();
+            }
+        }
+        // Mouse, focus and paste events are never asked for.
+        _ => {}
+    }
+    if !app.needs_arming() {
+        // Answered, closed, armed or out of sight. If it comes into sight
+        // again, it counts from its next drawing.
+        *question = Question::default();
+    }
+    Ok(code)
 }
 
 /// Have these effects done. Returns the exit code if one of them is to leave.
@@ -191,6 +262,20 @@ fn act(effects: Vec<Effect>, worker: &mut Worker) -> Option<u8> {
     None
 }
 
+/// One thing that was read from the terminal.
+struct Input {
+    /// The round in which this read began.
+    read: u64,
+    event: io::Result<Event>,
+}
+
+/// What the reading thread sends, in the order it was read.
+struct Events {
+    inputs: Receiver<Input>,
+    /// The number of the current round of reads.
+    reads: Arc<AtomicU64>,
+}
+
 /// Read keys and resizes on a thread of their own, which lasts until the
 /// program ends or reading fails.
 ///
@@ -198,18 +283,23 @@ fn act(effects: Vec<Effect>, worker: &mut Worker) -> Option<u8> {
 /// with or without a time limit, never return and use a full core. The loop in
 /// its `src/event/source/unix/mio.rs` goes on after an end of input and after
 /// most errors.
-fn read_events() -> io::Result<Receiver<io::Result<Event>>> {
-    let (sender, events) = mpsc::channel();
+fn read_events() -> io::Result<Events> {
+    let (sender, inputs) = mpsc::channel();
+    let reads = Arc::new(AtomicU64::new(0));
+    let current = Arc::clone(&reads);
     thread::Builder::new().spawn(move || {
         loop {
+            // Before the read, so that a read with this number found nothing that
+            // was typed before the round began.
+            let read = current.load(Ordering::SeqCst);
             let event = event::read();
             let failed = event.is_err();
-            if sender.send(event).is_err() || failed {
+            if sender.send(Input { read, event }).is_err() || failed {
                 return;
             }
         }
     })?;
-    Ok(events)
+    Ok(Events { inputs, reads })
 }
 
 /// The terminal while the view has it. Dropping it gives the terminal back.
@@ -313,59 +403,191 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::app::Overlay;
-    use super::app::tests::{names, press, unarmed_with};
+    use super::app::tests::unarmed_with;
     use super::*;
     use crate::status::sample;
 
-    #[test]
-    fn a_question_is_due_a_fixed_time_after_it_was_first_drawn() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let almost = ARM_AFTER - Duration::from_millis(1);
-        let mut question = Question::default();
-        assert!(!question.is_due(at(9999)));
-        question.drawn(false, start);
-        assert!(!question.is_due(at(9999)));
-        // Drawn again for every key, which changes nothing.
-        for ms in (0..200).step_by(10) {
-            question.drawn(true, at(ms));
+    /// The loop's state with a question on the screen, and a time that only
+    /// moves when told to.
+    struct Rig {
+        app: App,
+        worker: Worker,
+        question: Question,
+        reads: AtomicU64,
+        now: Instant,
+        /// How often the terminal's own queue was emptied.
+        discarded: usize,
+    }
+
+    impl Rig {
+        /// The question has just been drawn for the first time.
+        fn new() -> Self {
+            let source = Source {
+                path: "/none".into(),
+                home: "/none".into(),
+            };
+            let mut rig = Self {
+                app: unarmed_with(&[sample("api", 1, 0)]),
+                worker: Worker::new(Git::default(), source, mpsc::channel().0),
+                question: Question::default(),
+                reads: AtomicU64::new(0),
+                now: Instant::now(),
+                discarded: 0,
+            };
+            rig.draw();
+            rig
         }
-        assert!(!question.is_due(start + almost));
-        assert!(question.is_due(start + ARM_AFTER));
-        // Out of sight in between, so it is new.
-        question.drawn(false, at(200));
-        question.drawn(true, at(210));
-        assert!(!question.is_due(start + ARM_AFTER));
-        assert!(question.is_due(at(210) + ARM_AFTER));
+
+        fn draw(&mut self) {
+            self.question.drawn(self.app.needs_arming(), self.now);
+        }
+
+        /// Whether the reader is woken after this much more time.
+        fn wakes_after(&mut self, time: Duration) -> bool {
+            self.now += time;
+            let discard = || {
+                self.discarded += 1;
+                Ok(())
+            };
+            let wakes = self.question.needs_wake(self.now, &self.reads, discard);
+            wakes.unwrap()
+        }
+
+        fn take(&mut self, read: u64, event: Event) {
+            let input = Input {
+                read,
+                event: Ok(event),
+            };
+            let discard = || {
+                self.discarded += 1;
+                Ok(())
+            };
+            let taken = take(
+                input,
+                &mut self.app,
+                &mut self.worker,
+                &mut self.question,
+                discard,
+            );
+            assert_eq!(taken.unwrap(), None);
+        }
+
+        fn key(&mut self, read: u64, key: KeyCode) {
+            self.take(read, Event::Key(KeyEvent::new(key, KeyModifiers::NONE)));
+        }
+
+        /// A `y` from this round of reads. Returns whether it pushes.
+        fn yes(&mut self, read: u64) -> bool {
+            self.key(read, KeyCode::Char('y'));
+            self.app.running()
+        }
+    }
+
+    const NORMAL: Event = Event::Resize(100, 30);
+    const SMALL: Event = Event::Resize(79, 24);
+
+    #[test]
+    fn a_y_that_was_read_early_never_counts_however_late_it_comes() {
+        let mut rig = Rig::new();
+        assert!(!rig.wakes_after(ARM_AFTER - Duration::from_millis(1)));
+        assert!(!rig.yes(0));
+        assert!(rig.wakes_after(Duration::from_millis(1)));
+        assert_eq!((rig.discarded, rig.reads.load(Ordering::SeqCst)), (1, 1));
+        // The time is over and the queues are empty. The reader held these.
+        for _ in 0..3 {
+            assert!(!rig.yes(0));
+        }
+        // It was already waiting when the round began, so a key may be behind it.
+        rig.take(0, NORMAL);
+        assert!(rig.app.needs_arming() && !rig.yes(0));
+        assert!(!rig.yes(1)); // decoded before, and only read now
+        assert!(rig.wakes_after(Duration::ZERO)); // that size used the signal up
+        assert_eq!(rig.discarded, 1);
+        rig.take(1, NORMAL);
+        assert!(!rig.app.needs_arming());
+        // Again, for a key that Crossterm left in the terminal.
+        assert_eq!(rig.discarded, 2);
+        assert!(rig.yes(1));
     }
 
     #[test]
-    fn keys_from_before_the_question_is_armed_are_used_up() {
-        let source = Source {
-            path: "/none".into(),
-            home: "/none".into(),
-        };
-        let mut worker = Worker::new(Git::default(), source, mpsc::channel().0);
-        let key = |key| Ok(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)));
-        let (sender, events) = mpsc::channel();
+    fn a_sign_that_never_comes_never_arms_and_leaving_still_works() {
+        let mut rig = Rig::new();
         for _ in 0..1000 {
-            sender.send(key(KeyCode::Char('y'))).unwrap();
+            // Woken again each time, in case the signal was missed.
+            assert!(rig.wakes_after(ARM_AFTER));
+            assert!(!rig.wakes_after(KEY_WAIT / 2));
+            rig.draw();
+            assert!(!rig.yes(1));
         }
-        let mut app = unarmed_with(&[sample("api", 1, 0)]);
-        let code = take_until_armed(&mut app, &events, &mut worker).unwrap();
-        assert_eq!(code, None);
-        assert!(!app.running() && !app.needs_arming());
-        assert!(events.try_recv().is_err());
-        assert_eq!(names(&press(&mut app, "y")), ["api"]);
+        assert!(rig.app.needs_arming());
+        rig.key(0, KeyCode::Esc);
+        assert!(matches!(rig.app.overlay, Overlay::None));
+        assert!(!rig.wakes_after(ARM_AFTER));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut rig = Rig::new();
+        let input = Input {
+            read: 0,
+            event: Ok(Event::Key(ctrl_c)),
+        };
+        let taken = take(
+            input,
+            &mut rig.app,
+            &mut rig.worker,
+            &mut rig.question,
+            || Ok(()),
+        );
+        assert_eq!(taken.unwrap(), Some(INTERRUPTED));
+    }
 
-        // Esc is not lost, and what follows it is for the table.
-        for code in [KeyCode::Char('y'), KeyCode::Esc, KeyCode::Char('y')] {
-            sender.send(key(code)).unwrap();
+    #[test]
+    fn a_question_hidden_between_two_drawings_starts_over() {
+        // Armed, in the middle of its time, and while the reader is awaited.
+        for stage in 0..3 {
+            let mut rig = Rig::new();
+            if stage == 1 {
+                rig.now += ARM_AFTER / 2;
+            } else {
+                assert!(rig.wakes_after(ARM_AFTER));
+            }
+            if stage == 2 {
+                rig.take(1, NORMAL);
+                assert!(!rig.app.needs_arming());
+            }
+            // The size may even come from the awaited read.
+            rig.take(1, SMALL);
+            rig.take(1, NORMAL);
+            assert!(!rig.yes(1), "{stage}");
+            // Nothing counts before the next drawing, and then all of the time.
+            assert!(!rig.wakes_after(ARM_AFTER * 2), "{stage}");
+            rig.draw();
+            assert!(!rig.wakes_after(ARM_AFTER / 2), "{stage}");
+            assert!(rig.wakes_after(ARM_AFTER / 2), "{stage}");
+            // A sign from before is no sign now.
+            let round = rig.reads.load(Ordering::SeqCst);
+            rig.take(round - 1, NORMAL);
+            assert!(!rig.yes(round), "{stage}");
+            rig.take(round, NORMAL);
+            assert!(rig.yes(round), "{stage}");
         }
-        let mut app = unarmed_with(&[sample("api", 1, 0)]);
-        let code = take_until_armed(&mut app, &events, &mut worker).unwrap();
-        assert_eq!(code, None);
-        assert!(matches!(app.overlay, Overlay::None) && !app.running());
-        assert_eq!(events.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn input_that_never_pauses_does_not_keep_it_from_arming() {
+        let mut rig = Rig::new();
+        // Each step of the loop takes one key, so signals and results are looked
+        // at in between.
+        let mut keys = 0;
+        while !rig.wakes_after(Duration::from_millis(1)) {
+            assert!(!rig.yes(0));
+            rig.draw();
+            keys += 1;
+        }
+        assert_eq!(Duration::from_millis(keys + 1), ARM_AFTER);
+        for _ in 0..100 {
+            assert!(!rig.yes(1));
+        }
+        rig.take(1, NORMAL);
+        assert!(rig.yes(1));
     }
 }
