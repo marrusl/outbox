@@ -31,6 +31,8 @@ pub const USAGE: u8 = 2;
 /// Exit code: stopped by Ctrl+C.
 pub const INTERRUPTED: u8 = 130;
 
+/// What `completions fish` prints.
+const FISH_SCRIPT: &str = include_str!("../completions/outbox.fish");
 /// What `summary` prints when its count may leave something out.
 const SETUP_PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
 /// The heading of the name column.
@@ -80,6 +82,21 @@ pub enum CliCommand {
         /// Names as the table shows them
         repos: Vec<String>,
     },
+    /// Print the script for Tab completion
+    Completions {
+        /// The shell to complete in
+        shell: Shell,
+    },
+    /// Print the repo names, one a line, for the completion script
+    #[command(name = "__names", hide = true)]
+    Names,
+}
+
+/// The shells that Tab completion is written for.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Shell {
+    /// The fish shell
+    Fish,
 }
 
 /// Run a command, writing results to `out` and errors to stderr. Returns the exit code.
@@ -87,12 +104,23 @@ pub enum CliCommand {
 /// Every command that runs git installs signal handlers for the whole process.
 pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
     let explicit = cli.config.as_deref();
+    // These two serve the shell, and need no `--config` in a debug build: the
+    // script is fixed, and `names` sees to it by itself.
+    match cli.command {
+        Some(CliCommand::Completions { shell: Shell::Fish }) => {
+            return print(out, FISH_SCRIPT, DONE);
+        }
+        Some(CliCommand::Names) => return names(explicit, out),
+        _ => {}
+    }
     // Development must never read the person's own config by accident.
     if cfg!(debug_assertions) && explicit.is_none() {
         complain("outbox: a debug build needs --config <PATH>");
         return USAGE;
     }
     match (cli.command, source(explicit)) {
+        // Answered above.
+        (Some(CliCommand::Completions { .. } | CliCommand::Names), _) => DONE,
         (Some(CliCommand::Summary), source) => summary(source.as_ref(), explicit.is_some(), out),
         (_, None) => {
             complain("outbox: cannot find your home folder");
@@ -180,6 +208,24 @@ fn load(source: &Source) -> Result<Config, u8> {
         complain(&config_problem(&error, source));
         USAGE
     })
+}
+
+/// `outbox __names`. It runs while a person types, so every problem ends it
+/// quietly, it runs no git and it installs no signal handler.
+fn names(explicit: Option<&Path>, out: &mut dyn Write) -> u8 {
+    // A debug build never works out where the person's own config is.
+    if cfg!(debug_assertions) && explicit.is_none() {
+        return DONE;
+    }
+    let Some(config) = source(explicit).and_then(|source| source.load().ok()) else {
+        return DONE;
+    };
+    let repos = discover(&config);
+    let there = repos.iter().filter(|repo| !repo.missing);
+    let text: String = there.map(|repo| format!("{}\n", repo.label)).collect();
+    // Nobody is left to tell about a failed write.
+    let _ = write_all(out, &text);
+    DONE
 }
 
 /// `outbox summary`. It runs in shell greetings, so nothing makes it fail.
@@ -646,6 +692,8 @@ mod tests {
             Some(CliCommand::Summary) => ("summary", &[]),
             Some(CliCommand::Pull { repos }) => ("pull", repos),
             Some(CliCommand::Push { repos }) => ("push", repos),
+            Some(CliCommand::Completions { shell: Shell::Fish }) => ("completions fish", &[]),
+            Some(CliCommand::Names) => ("__names", &[]),
         };
         let words = names.iter().map(String::as_str);
         std::iter::once(verb)
@@ -675,6 +723,34 @@ mod tests {
             assert_eq!(describe(&cli), want, "{line}");
         }
         assert!(Cli::try_parse_from(["outbox", "--yes", "api"]).is_err());
+    }
+
+    #[test]
+    fn config_goes_before_or_after_every_command() {
+        for (words, want) in [
+            ("", "tui"),
+            ("status", "status"),
+            ("status --fetch", "status"),
+            ("summary", "summary"),
+            ("pull api", "pull api"),
+            ("push api web", "push api web"),
+            ("completions fish", "completions fish"),
+        ] {
+            for line in [
+                format!("--config c {words}"),
+                format!("{words} --config c"),
+                format!("--config=c {words}"),
+            ] {
+                let cli =
+                    Cli::try_parse_from(std::iter::once("outbox").chain(line.split_whitespace()))
+                        .unwrap();
+                assert_eq!(
+                    (describe(&cli).as_str(), cli.config.as_deref()),
+                    (want, Some(Path::new("c"))),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]
