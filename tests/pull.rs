@@ -46,6 +46,33 @@ fn fast_forwards_and_keeps_local_edits() {
 }
 
 #[test]
+fn edits_to_tracked_files_survive() {
+    let w = World::new();
+    let r = behind(&w, "api", "notes");
+    assert_eq!(pull_one(&w, &r).outcome, Outcome::Pulled(1));
+    // Both files are tracked now. The next commit touches neither.
+    let other = w.path().join("elsewhere/api");
+    std::fs::write(other.join("theirs"), "theirs\n").unwrap();
+    w.sh(&other, &["add", "theirs"]);
+    w.commit(&other, "more");
+    w.sh(&other, &["push", "-q"]);
+
+    std::fs::write(r.join("base"), "unstaged").unwrap();
+    std::fs::write(r.join("notes"), "staged").unwrap();
+    w.sh(&r, &["add", "notes"]);
+    assert_eq!(pull_one(&w, &r).outcome, Outcome::Pulled(1));
+    assert!(r.join("theirs").exists());
+    let kept = |file: &str| std::fs::read_to_string(r.join(file)).unwrap();
+    assert_eq!(
+        (kept("base"), kept("notes")),
+        ("unstaged".into(), "staged".into())
+    );
+    assert_eq!(w.sh(&r, &["diff", "--name-only"]), "base");
+    assert_eq!(w.sh(&r, &["diff", "--cached", "--name-only"]), "notes");
+    assert_eq!(w.sh(&r, &["show", ":notes"]), "staged");
+}
+
+#[test]
 fn refusals_change_nothing() {
     for (name, prepare) in [
         (
