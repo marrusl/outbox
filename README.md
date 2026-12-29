@@ -14,10 +14,8 @@ view of one commit uses one that came with 2.31.
 
 ### With Homebrew
 
-<!-- Before the first release: replace TAP with the name of the tap. -->
-
 ```sh
-brew install marrusl/TAP/outbox
+brew install marrusl/tap/outbox
 ```
 
 This builds `outbox` from source, so Homebrew installs Rust for the build. It
@@ -350,13 +348,11 @@ holds the rules for changes.
 3. Push the tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The
    workflow then runs again and creates the GitHub release.
 4. Once that run has passed, copy the formula from its summary to
-   `Formula/outbox.rb` in the tap, then commit and push it. A formula builds the
-   commit of the run it comes from, so do not take it from a rehearsal.
+   `Formula/outbox.rb` in the tap, `marrusl/homebrew-tap`, then commit and push it.
+   A formula builds the commit of the run it comes from, so do not take it from a
+   rehearsal.
 
 Do not move a tag once it is pushed. A tag ruleset on GitHub can prevent that.
-
-Before the first release, choose the tap and put its name under
-[Install](#install).
 
 To move from an install from source to the Homebrew one, run
 `cargo uninstall outbox`, remove `~/.config/fish/completions/outbox.fish`, and
