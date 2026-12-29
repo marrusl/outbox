@@ -234,6 +234,9 @@ pub struct Git {
     env: Vec<(OsString, OsString)>,
     stops: Vec<Stop>,
     skips_launcher: bool,
+    /// Stands for the git behind the launcher, on any machine.
+    #[cfg(test)]
+    looked_up: Option<PathBuf>,
 }
 
 impl Git {
@@ -292,13 +295,21 @@ impl Git {
             return Ok(GitOutput::never_started(End::Stopped));
         }
         let started = Instant::now();
-        let mut command = self.command(&self.program(limit), dir, args)?;
+        let program = self.program(limit);
+        let mut command = self.command(&program, dir, args)?;
         let mut child = {
             let _starting = match self.wait_to_start(started, limit) {
                 Ok(guard) => guard,
                 Err(end) => return Ok(GitOutput::never_started(end)),
             };
-            command.spawn()?
+            match command.spawn() {
+                // An update of Apple's tools can move the git that was looked
+                // up. The launcher knows where it is now.
+                Err(error) if error.kind() == ErrorKind::NotFound && program != Path::new(GIT) => {
+                    self.command(Path::new(GIT), dir, args)?.spawn()?
+                }
+                started => started?,
+            }
         };
         let readers = Reader::start(child.stdout.take())
             .and_then(|stdout| Ok((stdout, Reader::start(child.stderr.take())?)));
@@ -360,6 +371,10 @@ impl Git {
     fn program(&self, limit: Option<Duration>) -> PathBuf {
         if !self.skips_launcher {
             return GIT.into();
+        }
+        #[cfg(test)]
+        if let Some(path) = &self.looked_up {
+            return path.clone();
         }
         let launcher = GIT_LAUNCHER.map(Path::new);
         choose_program(self.first_on_path().as_deref(), launcher, || {
@@ -688,6 +703,47 @@ mod tests {
             assert_eq!(printed(end, stdout), None, "{end:?} {stdout:?}");
         }
         assert_eq!(git_in_exec_path(Err(ErrorKind::NotFound.into())), None);
+    }
+
+    /// A folder with one repo, and a `Git` for reads that takes this file in
+    /// the folder for the git behind the launcher.
+    fn reader_with(looked_up: &str) -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut git = Git::with_env(vec![
+            ("HOME".into(), dir.path().into()),
+            ("GIT_CONFIG_GLOBAL".into(), dir.path().join("none").into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+        ]);
+        git.looked_up = Some(dir.path().join(looked_up));
+        assert!(git.run(dir.path(), &["init", "-q"], None).unwrap().ok());
+        (dir, crate::status::for_reading(&git))
+    }
+
+    #[test]
+    fn a_read_runs_the_git_behind_the_launcher() {
+        let (dir, mut git) = reader_with("real");
+        // A shell writes it. If this process did, a git that another test
+        // starts could hold it open, and Linux would refuse to run it.
+        let script = r##"printf '#!/bin/sh\necho ran\n' >"$1" && chmod 755 "$1""##;
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", script, "sh"])
+            .arg(dir.path().join("real"));
+        assert!(shell.status().unwrap().success());
+        let run = |git: &Git| git.run(dir.path(), &["rev-parse", "--git-dir"], None);
+        assert_eq!(run(&git).unwrap().stdout, b"ran\n");
+        git.skips_launcher = false;
+        assert_eq!(run(&git).unwrap().stdout, b".git\n");
+    }
+
+    #[test]
+    fn a_read_survives_a_git_that_moved() {
+        let (dir, git) = reader_with("moved");
+        let run = |git: &Git| git.run(dir.path(), &["rev-parse", "--git-dir"], None);
+        assert_eq!(run(&git).unwrap().stdout, b".git\n");
+        let no_git = git.setting("PATH", "/nonexistent");
+        assert_eq!(run(&no_git).unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
