@@ -30,15 +30,22 @@ fn plan_for(w: &World, repos: &[&PathBuf]) -> PushPlan {
     PushPlan::new(&statuses, None)
 }
 
-/// Push these and return the reports.
+/// Push these, with no rule against any, and return the reports.
 fn go(w: &World, confirmed: Vec<ConfirmedPush>) -> Vec<Report> {
+    w.config("");
     let mut reports = Vec::new();
     let jobs = confirmed.into_iter().map(Job::Push).collect();
-    run_batch(&w.git(), jobs, &Stop::default(), &mut |event| {
-        if let BatchEvent::Finished(report) = event {
-            reports.push(report);
-        }
-    });
+    run_batch(
+        &w.git(),
+        &w.source(),
+        jobs,
+        &Stop::default(),
+        &mut |event| {
+            if let BatchEvent::Finished(report) = event {
+                reports.push(report);
+            }
+        },
+    );
     reports
 }
 
@@ -467,6 +474,7 @@ fn hooks_from_git_config_run() {
 #[test]
 fn stopping_marks_the_rest() {
     let w = World::new();
+    w.config("");
     let (a, b) = (w.repo("a"), w.repo("b"));
     let mark = w.path().join("mark");
     w.hook(
@@ -501,7 +509,7 @@ fn stopping_marks_the_rest() {
             .into_iter()
             .map(Job::Push)
             .collect();
-        run_batch(&w.git(), jobs, &stop, &mut |e| {
+        run_batch(&w.git(), &w.source(), jobs, &stop, &mut |e| {
             if let BatchEvent::Finished(r) = e {
                 // A stopped push still gets a fresh row.
                 let after = r.after.map(|status| status.push.is_ok());
@@ -522,9 +530,10 @@ fn a_check_that_was_cut_short_is_not_a_change() {
     let before = w.remote_tip("api", "main");
     w.commit(&r, "two");
     let confirmed = plan_for(&w, &[&r]).confirm();
+    w.config("");
     let stop = Stop::default();
     stop.now();
-    let (outcome, output) = push(&w.git().ending_with(&stop), &confirmed[0]);
+    let (outcome, output) = push(&w.git().ending_with(&stop), &w.source(), &confirmed[0]);
     assert_eq!((outcome, output), (Outcome::NotStarted, Vec::new()));
     assert_eq!(w.remote_tip("api", "main"), before);
 }

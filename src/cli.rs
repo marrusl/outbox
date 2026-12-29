@@ -15,7 +15,7 @@ use rustix::termios::{QueueSelector, tcflush};
 
 use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::config::{Config, ConfigError, EXAMPLE, Source};
-use crate::discover::{NameError, Repo, closest, discover, resolve};
+use crate::discover::{NameError, Repo, closest, discover, reread_push_rules, resolve};
 use crate::fetch::{fetch_all, read_all};
 use crate::git::{Git, Stop, StopLevel};
 use crate::platform::config_path;
@@ -281,10 +281,13 @@ fn stoppable_git_or_code() -> Result<(Stop, Git), u8> {
 
 /// The config, or the exit code once the person knows what is wrong with it.
 fn load(source: &Source) -> Result<Config, u8> {
-    source.load().map_err(|error| {
-        complain(&config_problem(&error, source));
-        USAGE
-    })
+    source.load().map_err(|error| unusable(&error, source))
+}
+
+/// Say what is wrong with the config, and return the exit code for that.
+fn unusable(error: &ConfigError, source: &Source) -> u8 {
+    complain(&config_problem(error, source));
+    USAGE
 }
 
 /// `outbox __names`. It runs while a person types, so every problem ends it
@@ -414,7 +417,7 @@ fn pull(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
     if nothing {
         return code;
     }
-    run_jobs(jobs, &stop, code, out)
+    run_jobs(source, jobs, &stop, code, out)
 }
 
 /// `outbox push`. Only a person at a terminal who was shown the plan, and typed
@@ -424,7 +427,7 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
         complain("outbox: push needs a terminal, to show the commits and ask");
         return USAGE;
     }
-    let repos = match pick(source, names, out) {
+    let mut repos = match pick(source, names, out) {
         Ok(repos) => repos,
         Err(code) => return code,
     };
@@ -432,11 +435,27 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
         Ok(both) => both,
         Err(code) => return code,
     };
-    let mut statuses = fetch_each(&git, &repos);
+    let fetched = fetch_each(&git, &repos);
+    // The fetches can take minutes, and the rules may have changed meanwhile.
+    if let Err(error) = reread_push_rules(source, &mut repos) {
+        stop.exit_on_signal();
+        if git.stopped() {
+            return INTERRUPTED;
+        }
+        return unusable(&error, source);
+    }
+    let mut statuses = read_all(&git, &repos);
+    // A read that was cut short looks like a repo to skip.
     if git.stopped() {
         return INTERRUPTED;
     }
-    statuses.sort_by_key(|status| repos.iter().position(|repo| repo.path == status.repo.path));
+    for before in fetched {
+        let same = |status: &&mut RepoStatus| status.repo.path == before.repo.path;
+        if let Some(status) = statuses.iter_mut().find(same) {
+            // This read did not fetch, so it does not know.
+            status.fetch_failed = before.fetch_failed;
+        }
+    }
     let plan = PushPlan::new(&statuses, None);
     let code = if plan.has_skipped() { INCOMPLETE } else { DONE };
     // Not on stderr, which may lead elsewhere: the person has to know that the
@@ -457,7 +476,7 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
     // The stop is looked at last, so that Ctrl+C wins over a yes before it.
     if matches!(&answer, Ok(typed) if is_yes(typed)) && !git.stopped() {
         let jobs = plan.confirm().into_iter().map(Job::Push).collect();
-        return run_jobs(jobs, &stop, code, out);
+        return run_jobs(source, jobs, &stop, code, out);
     }
     stop.exit_on_signal();
     // Without a newline typed, the cursor is still behind the question.
@@ -580,12 +599,12 @@ fn is_yes(typed: &[u8]) -> bool {
 
 /// Run the jobs, print what became of each and then a total. Returns the exit
 /// code, which is `code` if all of them were done.
-fn run_jobs(jobs: Vec<Job>, stop: &Stop, mut code: u8, out: &mut dyn Write) -> u8 {
+fn run_jobs(source: &Source, jobs: Vec<Job>, stop: &Stop, mut code: u8, out: &mut dyn Write) -> u8 {
     // With the stop, so that the second Ctrl+C also ends the read that follows
     // each job. Its result is not used here.
     let git = Git::default().ending_with(stop);
     let mut counts = BTreeMap::new();
-    run_batch(&git, jobs, stop, &mut |event| {
+    run_batch(&git, source, jobs, stop, &mut |event| {
         let BatchEvent::Finished(report) = event else {
             return;
         };

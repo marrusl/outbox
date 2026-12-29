@@ -249,7 +249,8 @@ push = false
   them. It does not remove a repo listed in `repos`.
 - `[[rule]]`: needs both `path` and `push`. With `push = false`, outbox never
   pushes the repo at or around `path`, or any repo below it, though it can still
-  pull them. `push = true` does not override that.
+  pull them. `push = true` does not override that. outbox reads the rules again
+  right before each push, so one you save while a push waits still stops it.
 
 Every list is empty unless you set it. Paths start with `~/` or `/`. The search
 stops at each repo it finds, and skips hidden folders and symlinks. Linked

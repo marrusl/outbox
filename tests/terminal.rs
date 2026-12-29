@@ -676,6 +676,23 @@ fn only_the_confirmed_commits_go_out() {
 }
 
 #[test]
+fn a_rule_saved_while_the_question_is_open_stops_that_push() {
+    let w = World::new();
+    for name in ["api", "website"] {
+        w.commit(&w.repo(name), "two");
+    }
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("aP");
+    t.wait_screen(ARMED);
+    w.never_push("api");
+    t.send("y");
+    t.wait_screen("1 pushed, 1 skipped. The unfinished repo is still selected");
+    t.wait_screen("The config says push = false for this repo");
+    assert!(!pushed(&w, "api") && pushed(&w, "website"));
+}
+
+#[test]
 fn one_ctrl_c_finishes_the_push_and_starts_no_more() {
     let w = World::new();
     let (mark, go) = two_to_push(&w);

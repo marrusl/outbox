@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use outbox::config::{Root, Source};
-use support::{Term, World, tripwire};
+use support::{Term, World, behind, tripwire};
 
 const COLS: u16 = 100;
 const ROWS: u16 = 30;
@@ -20,6 +20,14 @@ const SETTLE: Duration = Duration::from_millis(200);
 fn start(w: &World, words: &[&str]) -> Term {
     let c = w.config("roots = [\"{w}/work\"]");
     let args = [words, &["--config", c.to_str().unwrap()]].concat();
+    Term::outbox(w, &args, COLS, ROWS, &[])
+}
+
+/// The binary in a terminal, with the config that is there already. `option` is
+/// what names its path.
+fn start_as_configured(w: &World, option: &str, words: &[&str]) -> Term {
+    let c = w.path().join("config.toml");
+    let args = [&[option, c.to_str().unwrap()], words].concat();
     Term::outbox(w, &args, COLS, ROWS, &[])
 }
 
@@ -56,6 +64,19 @@ fn stick_fetch(w: &World, repo: &Path, mark: &Path) {
     // Git adds the path of the remote, which `sleep` would not accept.
     let stuck = format!("echo $$ >{}; exec sleep 60 #", mark.display());
     w.sh(repo, &["config", "remote.origin.uploadpack", &stuck]);
+}
+
+/// Make this repo's fetch leave its process id in the first file returned, and
+/// wait until there is a file at the second path. Then it works.
+fn hold_fetch(w: &World, repo: &Path) -> (PathBuf, PathBuf) {
+    let (mark, go) = (w.path().join("fetching"), w.path().join("fetch"));
+    let script = format!(
+        "echo $$ >{}; while ! test -e {}; do sleep 0.05; done; git-upload-pack",
+        mark.display(),
+        go.display()
+    );
+    w.sh(repo, &["config", "remote.origin.uploadpack", &script]);
+    (mark, go)
 }
 
 /// Whether a process has left its id in this file.
@@ -365,6 +386,201 @@ fn an_interrupt_ends_the_fetch_before_the_question() {
     assert_eq!(t.exit_code(), 130);
     assert!(!t.raw().contains("[y/N]"));
     until("the fetch is over", || gone(&mark));
+}
+
+/// A repo for each name, with one commit to push.
+fn each_with_a_commit(w: &World, names: &[&str]) -> Vec<PathBuf> {
+    let repos: Vec<_> = names.iter().map(|name| w.repo(name)).collect();
+    for repo in &repos {
+        w.commit(repo, "two");
+    }
+    repos
+}
+
+/// What a push says about a repo that got a rule after the yes.
+const RULED: &str = "The config says push = false for this repo, so it is only pulled.";
+/// A config with a mistake, and what is said about it after the path.
+const BROKEN: (&str, &str) = ("rots = []", " line 1: unknown field `rots`");
+
+#[test]
+fn a_config_saved_during_the_fetch_counts_for_the_question() {
+    let everything = "roots = [\"{w}/work\"]";
+    let ruled = |w: &World| w.never_push("api");
+    let free = |w: &World| drop(w.config(everything));
+    // config before, config after, question, text, whether api is pushed
+    type Save<'a> = &'a dyn Fn(&World);
+    let cases: [(Save, Save, &str, &str, bool); 2] = [
+        (
+            &free,
+            &ruled,
+            "Push 1 commit from 1 repo?",
+            "Skipping api: pull only",
+            false,
+        ),
+        (
+            &ruled,
+            &free,
+            "Push 2 commits from 2 repos?",
+            "example/api",
+            true,
+        ),
+    ];
+    for (before, after, question, shows, api) in cases {
+        let w = World::new();
+        let repos = each_with_a_commit(&w, &["api", "website"]);
+        let (mark, go) = hold_fetch(&w, &repos[0]);
+        before(&w);
+        let mut t = start_as_configured(&w, "--config", &["push"]);
+        until("the fetch starts", || started(&mark));
+        after(&w);
+        std::fs::write(go, "").unwrap();
+        t.wait_for("[y/N] ");
+        assert!(t.raw().contains(question), "{}", t.raw());
+        assert!(t.raw().contains(shows), "{}", t.raw());
+        thread::sleep(SETTLE);
+        t.send("y\n");
+        assert_eq!(t.exit_code(), u32::from(!api), "{}", t.raw());
+        assert_eq!((pushed(&w, "api"), pushed(&w, "website")), (api, true));
+    }
+}
+
+#[test]
+fn a_config_broken_during_the_fetch_ends_the_push() {
+    let w = World::new();
+    let repos = each_with_a_commit(&w, &["api", "website"]);
+    let (mark, go) = hold_fetch(&w, &repos[0]);
+    let mut t = start(&w, &["push"]);
+    until("the fetch starts", || started(&mark));
+    let path = w.config(BROKEN.0);
+    std::fs::write(go, "").unwrap();
+    assert_eq!(t.exit_code(), 2, "{}", t.raw());
+    let during = t.raw();
+    let says = format!("outbox: {}{}", path.display(), BROKEN.1);
+    assert!(during.starts_with(&says), "{during}");
+    assert!(!pushed(&w, "api") && !pushed(&w, "website"));
+    // The same as with a config that was broken from the start.
+    let mut t = start_as_configured(&w, "--config", &["push"]);
+    assert_eq!((t.exit_code(), t.raw()), (2, during));
+}
+
+#[test]
+fn a_config_saved_at_the_question_counts_for_each_push() {
+    // The option that names the file, the change, and what comes of it.
+    type Save = fn(&World);
+    let cases: [(&str, Save, bool, &str, &str); 3] = [
+        (
+            "--config",
+            |w| w.never_push("api"),
+            true,
+            "1 pushed, 1 skipped.",
+            RULED,
+        ),
+        (
+            "--first-run",
+            |w| w.never_push("api"),
+            true,
+            "1 pushed, 1 skipped.",
+            RULED,
+        ),
+        (
+            "--config",
+            |w| drop(w.config(BROKEN.0)),
+            false,
+            "2 skipped.",
+            BROKEN.1,
+        ),
+    ];
+    for (option, save, website, total, why) in cases {
+        let w = World::new();
+        each_with_a_commit(&w, &["api", "website"]);
+        w.config("roots = [\"{w}/work\"]");
+        let mut t = start_as_configured(&w, option, &["push"]);
+        t.wait_for("Push 2 commits from 2 repos? [y/N] ");
+        save(&w);
+        thread::sleep(SETTLE);
+        t.send("y\n");
+        assert_eq!(t.exit_code(), 1, "{}", t.raw());
+        assert_eq!((pushed(&w, "api"), pushed(&w, "website")), (false, website));
+        let raw = t.raw();
+        assert!(
+            raw.contains("api: skipped\r\n") && raw.contains(why),
+            "{raw}"
+        );
+        assert!(raw.ends_with(&format!("{total}\r\n")), "{raw}");
+    }
+}
+
+#[test]
+fn a_rule_removed_at_the_question_adds_no_push() {
+    let w = World::new();
+    each_with_a_commit(&w, &["api", "website"]);
+    w.never_push("api");
+    let mut t = start_as_configured(&w, "--config", &["push"]);
+    t.wait_for("Push 1 commit from 1 repo? [y/N] ");
+    w.config("roots = [\"{w}/work\"]");
+    thread::sleep(SETTLE);
+    t.send("y\n");
+    assert_eq!(t.exit_code(), 1); // api was skipped
+    assert!(!pushed(&w, "api") && pushed(&w, "website"));
+}
+
+#[test]
+fn a_config_saved_while_an_earlier_push_runs_counts_for_the_next() {
+    type Save = fn(&World);
+    let cases: [(Save, bool, &str, &str); 2] = [
+        (
+            |w| w.never_push("notes"),
+            true,
+            "2 pushed, 1 skipped.",
+            RULED,
+        ),
+        (
+            |w| drop(w.config(BROKEN.0)),
+            false,
+            "1 pushed, 2 skipped.",
+            BROKEN.1,
+        ),
+    ];
+    for (save, website, total, why) in cases {
+        let w = World::new();
+        let repos = each_with_a_commit(&w, &["api", "notes", "website"]);
+        let (mark, go) = (w.path().join("pushing"), w.path().join("go"));
+        let wait = format!(
+            "echo $$ >{}; while ! test -e {}; do sleep 0.05; done",
+            mark.display(),
+            go.display()
+        );
+        w.hook(&repos[0], "pre-push", &wait);
+        let mut t = start(&w, &["push"]);
+        t.wait_for("[y/N] ");
+        thread::sleep(SETTLE);
+        t.send("y\n");
+        until("the push starts", || started(&mark));
+        save(&w);
+        std::fs::write(go, "").unwrap();
+        assert_eq!(t.exit_code(), 1, "{}", t.raw());
+        let done = ["api", "notes", "website"].map(|name| pushed(&w, name));
+        assert_eq!(done, [true, false, website]);
+        let raw = t.raw();
+        assert!(
+            raw.contains("notes: skipped\r\n") && raw.contains(why),
+            "{raw}"
+        );
+        assert!(raw.ends_with(&format!("{total}\r\n")), "{raw}");
+    }
+}
+
+#[test]
+fn a_pull_goes_on_with_a_config_that_broke_meanwhile() {
+    let w = World::new();
+    let r = behind(&w, "api", "theirs");
+    let (mark, go) = hold_fetch(&w, &r);
+    let mut t = start(&w, &["pull"]);
+    until("the fetch starts", || started(&mark));
+    w.config(BROKEN.0);
+    std::fs::write(go, "").unwrap();
+    assert_eq!(t.exit_code(), 0, "{}", t.raw());
+    assert!(t.raw().starts_with("api: pulled 1\r\n"), "{}", t.raw());
 }
 
 /// Two repos whose first push waits in a hook that leaves its process id in the

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use outbox::config::Source;
 use outbox::discover::Repo;
 use outbox::git::{CommitId, Git, own_session};
 use outbox::text::Clean;
@@ -133,6 +134,22 @@ impl World {
         let text = text.replace("{w}", self.path().to_str().unwrap());
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    /// Where the config is that `config` writes.
+    pub fn source(&self) -> Source {
+        Source {
+            path: self.path().join("config.toml"),
+            home: self.home(),
+        }
+    }
+
+    /// Write a config with every repo under `work`, and a rule that this one is
+    /// never pushed.
+    pub fn never_push(&self, name: &str) {
+        self.config(&format!(
+            "roots = [\"{{w}}/work\"]\n[[rule]]\npath = \"{{w}}/work/{name}\"\npush = false\n"
+        ));
     }
 
     /// The binary with this world's environment and no terminal, not yet started.

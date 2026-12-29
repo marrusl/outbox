@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Error;
 use std::path::PathBuf;
+use std::slice;
 
 use crate::batch::Outcome;
-use crate::discover::Repo;
+use crate::config::Source;
+use crate::discover::{Repo, reread_push_rules};
 use crate::git::{CommitId, End, Git, GitOutput};
 use crate::status::{self, BRANCH_REFS, Block, Commit, PushTarget, READ_LIMIT, RepoStatus};
 use crate::text::{Clean, width};
@@ -233,14 +235,15 @@ impl ConfirmedPush {
     }
 }
 
-/// Push it, if the repo is still as it was confirmed. Also returns what to show
-/// about it: what git and its hooks printed, and what is worth adding.
+/// Push it, if the repo is still as it was confirmed and the config, read again
+/// from `source`, still allows it. Also returns what to show about it: what git
+/// and its hooks printed, and what is worth adding.
 ///
 /// It sends the confirmed commit and what that builds on, whatever the branch
 /// has by now. There is no time limit, because a hook may run for minutes.
-pub fn push(git: &Git, confirmed: &ConfirmedPush) -> (Outcome, Vec<Clean>) {
+pub fn push(git: &Git, source: &Source, confirmed: &ConfirmedPush) -> (Outcome, Vec<Clean>) {
     let target = &confirmed.target;
-    let checked = newer_commits(git, target);
+    let checked = newer_commits(git, source, target);
     // First, because a check that was cut short looks like a change.
     if git.stopped() {
         return (Outcome::NotStarted, Vec::new());
@@ -254,12 +257,19 @@ pub fn push(git: &Git, confirmed: &ConfirmedPush) -> (Outcome, Vec<Clean>) {
     result(confirmed, newer, out)
 }
 
-/// Check that the push still goes where it was confirmed and that its commit is
-/// still on the branch. Returns how many commits the branch has beyond it, or
-/// why there must be no push.
-fn newer_commits(git: &Git, target: &PushTarget) -> Result<usize, Vec<Clean>> {
+/// Check that the config still allows the push, that it still goes where it was
+/// confirmed and that its commit is still on the branch. Returns how many
+/// commits the branch has beyond it, or why there must be no push.
+fn newer_commits(git: &Git, source: &Source, target: &PushTarget) -> Result<usize, Vec<Clean>> {
     let changed = || vec![Clean::new("changed since you confirmed")];
-    let now = match status::read(git, target.repo()).push {
+    // The rules can be minutes old, if an earlier push had a slow hook.
+    let mut repo = target.repo().clone();
+    reread_push_rules(source, slice::from_mut(&mut repo))
+        .map_err(|error| not_checked(vec![Clean::new(&error.to_string())]))?;
+    if !repo.may_push {
+        return Err(Block::PullOnly.explain());
+    }
+    let now = match status::read(git, &repo).push {
         Ok(now) if now.same_destination(target) => now,
         Err(Block::ReadFailed(lines)) => return Err(not_checked(lines)),
         _ => return Err(changed()),

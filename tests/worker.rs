@@ -25,11 +25,7 @@ const CONFIG: &str = "roots = [\"{w}/work\"]\n";
 
 fn worker(w: &World) -> (Worker, Receiver<Msg>) {
     let (tx, rx) = mpsc::channel();
-    let source = Source {
-        path: w.path().join("config.toml"),
-        home: w.path().join("home"),
-    };
-    (Worker::new(w.git(), source, tx), rx)
+    (Worker::new(w.git(), w.source(), tx), rx)
 }
 
 /// What a yes to all of these repos leads to.
@@ -122,6 +118,7 @@ fn a_plan_is_read_anew_and_always_answered() {
 #[test]
 fn a_run_reports_every_job() {
     let w = World::new();
+    w.config(CONFIG);
     let (api, web) = (w.repo("api"), w.repo("website"));
     let tip = w.commit(&api, "two");
     w.commit(&web, "two");
@@ -144,6 +141,7 @@ fn a_stopped_run_still_reports_every_job() {
     // Once: the push under way is finished. Twice: it is ended.
     for (stops, first) in [(1, Outcome::Pushed(1)), (2, Outcome::Unknown)] {
         let w = World::new();
+        w.config(CONFIG);
         let (api, web) = (w.repo("api"), w.repo("website"));
         w.commit(&api, "two");
         w.commit(&web, "two");
@@ -174,6 +172,7 @@ fn a_stopped_run_still_reports_every_job() {
 #[test]
 fn quitting_ends_a_run_and_it_still_reports_every_job() {
     let w = World::new();
+    w.config(CONFIG);
     let (api, web) = (w.repo("api"), w.repo("website"));
     w.commit(&api, "two");
     w.commit(&web, "two");
@@ -260,7 +259,7 @@ fn the_cheap_check_never_feeds_a_push() {
         (plan.is_empty(), plan.notes()),
         (true, vec!["Skipping api: push elsewhere".to_string()])
     );
-    assert_eq!(push(&w.git(), &confirmed).0, Outcome::Changed);
+    assert_eq!(push(&w.git(), &w.source(), &confirmed).0, Outcome::Changed);
     worker.perform(Effect::Refresh); // opening and `r`
     let Msg::Loaded(rows, _) = next() else {
         panic!()
@@ -609,6 +608,136 @@ fn with_a_broken_config_nothing_is_pushed() {
     assert!(matches!(app.update(key('y'))[..], [Effect::Run(_)]));
     app.update(Msg::BatchDone);
     assert!(!app.status_line().contains("line 1"));
+}
+
+/// A view with the question whether to push these repos, each with one commit.
+fn asking(w: &World, worker: &mut Worker, rx: &Receiver<Msg>, names: &[&str]) -> App {
+    for name in names {
+        w.commit(&w.repo(name), "two");
+    }
+    w.config(CONFIG);
+    let (mut app, fetched) = opened(worker, rx, "");
+    fetched.into_iter().for_each(|msg| drop(app.update(msg)));
+    tell(&mut app, worker, key('a'));
+    press_push(&mut app, worker, rx);
+    app.arm();
+    app
+}
+
+/// Whether the remote has the commit of each of these.
+fn pushed(w: &World, names: &[&str]) -> Vec<bool> {
+    let is_there = |name: &&str| {
+        let tip = w.sh(&w.path().join("work").join(name), &["rev-parse", "HEAD"]);
+        w.remote_tip(name, "main") == tip
+    };
+    names.iter().map(is_there).collect()
+}
+
+/// What is said about each repo that was skipped, its lines joined.
+fn why_not(reports: &[Report]) -> Vec<String> {
+    let skipped = reports.iter().filter(|r| r.outcome == Outcome::Changed);
+    let text = |report: &Report| {
+        let lines = report.output.iter().map(|line| line.as_str().to_owned());
+        lines.collect::<Vec<_>>().join("|")
+    };
+    skipped.map(text).collect()
+}
+
+const RULED: &str = "The config says push = false for this repo, so it is only pulled.";
+
+/// What is said about a repo that is not pushed because of the config `rots`.
+fn unreadable(w: &World) -> String {
+    w.config("rots = []");
+    let error = w.source().load().unwrap_err();
+    format!("Not pushed, because it could not be checked:|{error}")
+}
+
+#[test]
+fn a_config_saved_while_the_view_waits_for_a_fetch_counts() {
+    for (broken, line) in [(false, PULL_ONLY), (true, "rots")] {
+        let w = World::new();
+        w.commit(&w.repo("api"), "two");
+        w.config(CONFIG);
+        let (mut worker, rx) = worker(&w);
+        let (mut app, mut fetched) = opened(&mut worker, &rx, "api");
+        tell(&mut app, &mut worker, key('P'));
+        assert!(app.status_line().starts_with("Waiting for the fetch"));
+        if broken {
+            w.config("rots = []");
+        } else {
+            w.never_push("api");
+        }
+        tell(&mut app, &mut worker, fetched.remove(0));
+        let answer = rx.recv_timeout(ANSWER_WAIT).unwrap();
+        tell(&mut app, &mut worker, answer);
+        assert!(app.status_line().contains(line), "{}", app.status_line());
+        app.arm();
+        assert_eq!(app.update(key('y')), []);
+        assert_eq!(pushed(&w, &["api"]), [false]);
+    }
+}
+
+#[test]
+fn a_config_saved_while_the_view_asks_counts_for_each_push() {
+    let names = ["api", "website"];
+    for broken in [false, true] {
+        let w = World::new();
+        let (mut worker, rx) = worker(&w);
+        let mut app = asking(&w, &mut worker, &rx, &names);
+        let why = if broken {
+            vec![unreadable(&w); 2]
+        } else {
+            w.never_push("api");
+            vec![RULED.to_owned()]
+        };
+        tell(&mut app, &mut worker, key('y'));
+        let reports = reports(&rx);
+        assert_eq!(why_not(&reports), why);
+        assert_eq!(pushed(&w, &names), [false, !broken]);
+    }
+}
+
+#[test]
+fn a_rule_removed_while_the_view_asks_adds_no_push() {
+    let w = World::new();
+    let names = ["api", "website"];
+    for name in names {
+        w.commit(&w.repo(name), "two");
+    }
+    w.never_push("api");
+    let (mut worker, rx) = worker(&w);
+    let (mut app, fetched) = opened(&mut worker, &rx, "");
+    fetched.into_iter().for_each(|msg| drop(app.update(msg)));
+    tell(&mut app, &mut worker, key('a'));
+    press_push(&mut app, &mut worker, &rx);
+    app.arm();
+    w.config(CONFIG);
+    tell(&mut app, &mut worker, key('y'));
+    assert_eq!(outcomes(&reports(&rx)), [Outcome::Pushed(1)]);
+    assert_eq!(pushed(&w, &names), [false, true]);
+}
+
+#[test]
+fn a_config_saved_while_the_view_runs_a_push_counts_for_the_next() {
+    let names = ["api", "notes", "website"];
+    for broken in [false, true] {
+        let w = World::new();
+        let (mut worker, rx) = worker(&w);
+        let mut app = asking(&w, &mut worker, &rx, &names);
+        let (runs, go) = waiting_hook(&w, &w.path().join("work/api"));
+        tell(&mut app, &mut worker, key('y'));
+        wait_for_file(&runs);
+        let why = if broken {
+            vec![unreadable(&w); 2]
+        } else {
+            w.never_push("notes");
+            vec![RULED.to_owned()]
+        };
+        std::fs::write(go, "").unwrap();
+        let reports = reports(&rx);
+        assert_eq!(why_not(&reports), why);
+        assert_eq!(pushed(&w, &names), [true, false, !broken]);
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::config::Source;
 use crate::discover::Repo;
 use crate::git::{Git, Stop, StopLevel};
 use crate::pull::pull;
@@ -19,8 +20,8 @@ pub enum Outcome {
     /// Git reported no success, and listed nothing as sent. If the connection
     /// broke before the remote answered, the commits may still have arrived.
     PushFailed,
-    /// Nothing was sent: the repo is not as it was confirmed, or could not be
-    /// checked.
+    /// Nothing was sent: the repo is not as it was confirmed, the config no longer
+    /// allows it, or one of the two could not be checked.
     Changed,
     /// The commits may have reached the remote: the push was stopped, git failed
     /// after it listed them as sent, or it listed them as sent to another branch.
@@ -110,7 +111,15 @@ pub enum BatchEvent {
 /// Run the jobs one at a time, reporting every one, including those never started.
 ///
 /// The first stop request lets the job under way finish, and the next ends it.
-pub fn run_batch(git: &Git, jobs: Vec<Job>, stop: &Stop, on_event: &mut dyn FnMut(BatchEvent)) {
+///
+/// Each push reads its rules from `source` again. A pull does not use it.
+pub fn run_batch(
+    git: &Git,
+    source: &Source,
+    jobs: Vec<Job>,
+    stop: &Stop,
+    on_event: &mut dyn FnMut(BatchEvent),
+) {
     let stoppable = git.ending_with(stop);
     for job in jobs {
         let repo = job.repo().clone();
@@ -125,7 +134,7 @@ pub fn run_batch(git: &Git, jobs: Vec<Job>, stop: &Stop, on_event: &mut dyn FnMu
         }
         on_event(BatchEvent::Started(repo.path.clone()));
         let (outcome, output) = match &job {
-            Job::Push(confirmed) => push(&stoppable, confirmed),
+            Job::Push(confirmed) => push(&stoppable, source, confirmed),
             Job::Pull(target) => pull(&stoppable, target),
         };
         // Not with `stoppable`, so that a stopped push still gets a fresh row.

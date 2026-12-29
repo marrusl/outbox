@@ -13,16 +13,23 @@ use outbox::pull::pull;
 use outbox::status::{Block, read};
 use support::{World, behind, repo_at};
 
-/// Pull what a fresh read allows, and return the report.
+/// Pull what a fresh read allows, and return the report. There is no config,
+/// because a pull does not depend on it.
 fn pull_one(w: &World, path: &Path) -> Report {
     let target = read(&w.git(), &repo_at(path)).pull.unwrap();
     let mut reports = Vec::new();
     let jobs = vec![Job::Pull(target)];
-    run_batch(&w.git(), jobs, &Stop::default(), &mut |event| {
-        if let BatchEvent::Finished(report) = event {
-            reports.push(report);
-        }
-    });
+    run_batch(
+        &w.git(),
+        &w.source(),
+        jobs,
+        &Stop::default(),
+        &mut |event| {
+            if let BatchEvent::Finished(report) = event {
+                reports.push(report);
+            }
+        },
+    );
     assert_eq!(reports.len(), 1);
     reports.remove(0)
 }

@@ -8,7 +8,7 @@ use std::{io, thread};
 use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::cli::short_path;
 use crate::config::{Config, Source};
-use crate::discover::{Repo, apply_push_rules, discover};
+use crate::discover::{Repo, discover, reread_push_rules};
 use crate::fetch::{Seen, fetch_all, read_all, read_each};
 use crate::git::{CommitId, Git, Stop};
 use crate::platform::open_page;
@@ -107,9 +107,10 @@ impl Worker {
             Effect::Run(jobs) => {
                 // A new one each time, because a stop is never taken back.
                 self.run = Stop::default();
-                let (git, stop) = (self.git.clone(), self.run.clone());
+                let (git, source) = (self.git.clone(), self.source.clone());
+                let stop = self.run.clone();
                 let repos: Vec<_> = jobs.iter().map(|job| job.repo().clone()).collect();
-                let started = start(move || run(&git, jobs, &stop, &tx));
+                let started = start(move || run(&git, &source, jobs, &stop, &tx));
                 if let Err(error) = started {
                     not_started(repos, &error, &self.tx);
                 }
@@ -194,9 +195,7 @@ fn prepare(
     mut repos: Vec<Repo>,
     shown: &Shown,
 ) -> Result<PushPlan, Clean> {
-    let config = source.load();
-    let config = config.map_err(|error| Clean::new(&error.to_string()))?;
-    apply_push_rules(&config, &mut repos);
+    reread_push_rules(source, &mut repos).map_err(|error| Clean::new(&error.to_string()))?;
     Ok(PushPlan::new(&read_all(git, &repos), Some(shown)))
 }
 
@@ -227,8 +226,10 @@ fn where_searched(config: &Config, source: &Source) -> Empty {
 }
 
 /// Do the jobs. Sends one `Finished` for each, and then `BatchDone`.
-fn run(git: &Git, jobs: Vec<Job>, stop: &Stop, tx: &Sender<Msg>) {
-    run_batch(git, jobs, stop, &mut |event| send(tx, Msg::Batch(event)));
+fn run(git: &Git, source: &Source, jobs: Vec<Job>, stop: &Stop, tx: &Sender<Msg>) {
+    run_batch(git, source, jobs, stop, &mut |event| {
+        send(tx, Msg::Batch(event));
+    });
     send(tx, Msg::BatchDone);
 }
 

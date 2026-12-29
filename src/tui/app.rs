@@ -641,8 +641,9 @@ impl App {
     /// targets go by the old rules too, and with them a repo that is now
     /// `push = false` could be pushed. The next pass reads what the fetch brought.
     ///
-    /// After a push, the row can be the older one, because a push goes by what the
-    /// config says when it is prepared. The next pass then updates the row.
+    /// After a push, the row can be the older one, because the read that follows a
+    /// push has the rules from when it was prepared. The next pass then updates
+    /// the row.
     fn under_current_rules(&mut self, at: usize, late: RepoStatus) -> RepoStatus {
         let current = &self.rows[at].status;
         if late.repo == current.repo {

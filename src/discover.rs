@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError, Source};
 use crate::text::Clean;
 
 /// What makes a folder a repo, when it is a folder itself.
@@ -93,9 +93,17 @@ pub fn discover(config: &Config) -> Vec<Repo> {
     repos
 }
 
-/// Set `may_push` of repos found earlier to what this config says. Searches no
-/// folders and runs no git, so labels and missing entries stay as they are.
-pub fn apply_push_rules(config: &Config, repos: &mut [Repo]) {
+/// Set `may_push` of repos found earlier to what the config says now. Searches
+/// no folders and runs no git, so labels and missing entries stay as they are.
+///
+/// After an error the repos are as before. The caller must then push none of
+/// them.
+pub fn reread_push_rules(source: &Source, repos: &mut [Repo]) -> Result<(), ConfigError> {
+    apply_push_rules(&source.load()?, repos);
+    Ok(())
+}
+
+fn apply_push_rules(config: &Config, repos: &mut [Repo]) {
     let (protected, _) = rule_folders(config);
     for repo in repos {
         repo.may_push = allows_push(&protected, &repo.path, repo.missing);
