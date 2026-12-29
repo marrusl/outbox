@@ -31,9 +31,9 @@ pub enum Outcome {
     UpToDate,
     /// The pull's own fetch failed.
     FetchFailed,
-    /// The repo could not be pulled, or git did not end the merge with success.
-    /// A merge that was ended partway may have changed files, and one that was
-    /// ended in its hook has already moved the branch.
+    /// The repo was not pulled, or it is not certain that it was: the merge did
+    /// not end with success, or the branch was not found to have the commits
+    /// after it. Files may have changed then, and the branch may have moved.
     PullFailed,
     /// Stopped before anything was sent or fetched.
     NotStarted,

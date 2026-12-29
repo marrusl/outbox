@@ -8,7 +8,7 @@
 - **Gate:** every commit passes `scripts/check`: `cargo fmt --check`, `cargo clippy --all-targets -- -D clippy::all` and `cargo test`.
 - **Commits:** `type(scope): subject`, a body saying why, ending `Assisted-by: <tool> (<model>)`. Never `Co-Authored-By:`, even if a tool asks for it. Never push.
 - **Push command, exactly:** `git push --porcelain --no-follow-tags --recurse-submodules=no <remote> <commit-id>:heads/<branch>`
-- **Merge command, exactly:** `git merge --ff-only --no-autostash <commit-id>`
+- **Merge command, exactly:** `git merge --ff-only --no-squash --no-autostash --no-overwrite-ignore <commit-id>`
 - **Never:** force, rebase, publish a branch, push a tag, push a linked worktree's branch, delete a lock file, or push without a confirmation.
 - **Never:** fetch, pull or push from a timer. There is no `--yes`, and repo names without `push` or `pull` do nothing.
 - **Public content:** this repo is public with its full history. No AI team member names, private repo names, personal paths or internal planning references. Fixtures and examples use made-up names: owner `example`, repos `api`, `website`, `notes`.

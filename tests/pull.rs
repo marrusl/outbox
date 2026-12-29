@@ -99,24 +99,83 @@ fn a_switched_branch_is_left_alone() {
     );
 }
 
+/// Settings that ask a merge for something other than a fast-forward that
+/// keeps every local file.
+const MERGE_SETTINGS: [(&str, &str); 8] = [
+    ("[merge]", "ff = no"),
+    ("[pull]", "ff = false"),
+    ("[pull]", "rebase = true"),
+    ("[branch \"main\"]", "mergeOptions = --squash"),
+    ("[branch \"main\"]", "mergeOptions = --no-ff"),
+    ("[branch \"main\"]", "mergeOptions = --no-commit"),
+    ("[branch \"main\"]", "mergeOptions = --autostash"),
+    ("[branch \"main\"]", "mergeOptions = --overwrite-ignore"),
+];
+
+/// Add this to the repo's own config.
+fn configure(repo: &Path, section: &str, setting: &str) {
+    let config = repo.join(".git/config");
+    let own = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{own}{section}\n{setting}\n")).unwrap();
+}
+
 #[test]
-fn no_setting_makes_a_merge_commit() {
-    for (section, setting) in [
-        ("[merge]", "ff = no"),
-        ("[pull]", "ff = false"),
-        ("[pull]", "rebase = true"),
-        ("[branch \"main\"]", "mergeOptions = --no-ff"),
-        ("[branch \"main\"]", "mergeOptions = --no-commit"),
+fn every_setting_still_only_fast_forwards() {
+    for (section, setting) in MERGE_SETTINGS {
+        let w = World::new();
+        let r = behind(&w, "api", "base");
+        configure(&r, section, setting);
+        let report = pull_one(&w, &r);
+        let main = w.sh(&r, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(main, w.remote_tip("api", "main"), "{section} {setting}");
+        assert_eq!(report.outcome, Outcome::Pulled(1), "{section} {setting}");
+        assert_eq!(w.sh(&r, &["status", "--short"]), "", "{section} {setting}");
+    }
+}
+
+#[test]
+fn an_ignored_file_in_the_way_is_kept() {
+    for (section, setting) in MERGE_SETTINGS {
+        let w = World::new();
+        let r = behind(&w, "api", "secret");
+        configure(&r, section, setting);
+        std::fs::write(r.join(".git/info/exclude"), "secret\n").unwrap();
+        std::fs::write(r.join("secret"), "mine").unwrap();
+        let before = w.sh(&r, &["rev-parse", "HEAD"]);
+        let report = pull_one(&w, &r);
+        let kept = std::fs::read_to_string(r.join("secret")).unwrap();
+        assert_eq!(kept, "mine", "{section} {setting}");
+        assert_eq!(report.outcome, Outcome::PullFailed, "{section} {setting}");
+        let says = |text: &str| report.output.iter().any(|l| l.as_str().contains(text));
+        assert!(says("would be overwritten"), "{:?}", report.output);
+        assert!(says("secret"), "{:?}", report.output);
+        assert_eq!(w.sh(&r, &["rev-parse", "HEAD"]), before);
+        assert_eq!(w.sh(&r, &["status", "--short"]), "", "{section} {setting}");
+    }
+}
+
+#[test]
+fn success_counts_only_once_the_branch_has_the_commits() {
+    for (hook, last) in [
+        (
+            "git update-ref refs/heads/main ORIG_HEAD",
+            "Git reported success, but main does not have these commits. \
+             Look at the repo before you go on.",
+        ),
+        (
+            "echo '[broken' > .git/config",
+            "The pull may have finished, but it could not be checked. \
+             Look at the repo before you go on.",
+        ),
     ] {
         let w = World::new();
         let r = behind(&w, "api", "base");
-        let config = r.join(".git/config");
-        let own = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, format!("{own}{section}\n{setting}\n")).unwrap();
+        w.hook(&r, "post-merge", hook);
         let report = pull_one(&w, &r);
-        assert_eq!(report.outcome, Outcome::Pulled(1), "{section} {setting}");
-        let head = w.sh(&r, &["rev-parse", "HEAD"]);
-        assert_eq!(head, w.remote_tip("api", "main"), "{section} {setting}");
+        assert_eq!(report.outcome, Outcome::PullFailed, "{hook}");
+        assert_eq!(report.output.last().unwrap().as_str(), last, "{hook}");
+        // What git printed comes first.
+        assert!(report.output.len() > 1, "{hook}");
     }
 }
 
@@ -177,6 +236,10 @@ fn a_stopped_pull_does_not_move_the_branch() {
     std::fs::write(r.join(".git/info/attributes"), "base filter=slow\n").unwrap();
     let (outcome, output) = pull_until(&w, &r, &mark);
     assert_eq!(outcome, Outcome::PullFailed);
-    assert_eq!(output.last().unwrap(), "Stopped.");
+    assert_eq!(
+        output.last().unwrap(),
+        "Stopped. The pull may have finished, or left some files changed. \
+         Look at the repo before you go on."
+    );
     assert_eq!(w.sh(&r, &["rev-parse", "HEAD"]), before);
 }

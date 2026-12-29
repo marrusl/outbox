@@ -3,12 +3,22 @@
 use crate::batch::Outcome;
 use crate::fetch::fetch_and_read;
 use crate::git::{CommitId, End, Git, GitOutput};
-use crate::status::PullTarget;
+use crate::status::{self, BRANCH_REFS, PullTarget, READ_LIMIT};
 use crate::text::Clean;
+
+/// What `git merge-base --is-ancestor` exits with when it is not one.
+const NOT_AN_ANCESTOR: i32 = 1;
+const STOPPED: &str = "Stopped. The pull may have finished, or left some files changed. \
+                       Look at the repo before you go on.";
+const NOT_CHECKED: &str = "The pull may have finished, but it could not be checked. \
+                           Look at the repo before you go on.";
 
 /// Fetch, then fast-forward the branch if it is still the one in `target` and
 /// may still be pulled. Also returns what to show about it: what git and its
 /// hooks printed, and what is worth adding.
+///
+/// It counts as pulled only if git reports success and the branch then has the
+/// commits. Nothing is undone after a merge that failed or was stopped.
 ///
 /// The merge has no time limit, because a hook may run for minutes.
 pub fn pull(git: &Git, target: &PullTarget) -> (Outcome, Vec<Clean>) {
@@ -29,16 +39,53 @@ pub fn pull(git: &Git, target: &PullTarget) -> (Outcome, Vec<Clean>) {
         return (Outcome::UpToDate, Vec::new());
     };
     let out = git.run(&target.repo().path, &merge_args(&newest.id), None);
-    result(status.to_pull.len(), out)
+    let (outcome, mut output) = result(status.to_pull.len(), out);
+    if outcome.is_done()
+        && let Err(why) = check(git, target, &newest.id)
+    {
+        output.push(why);
+        return (Outcome::PullFailed, output);
+    }
+    (outcome, output)
+}
+
+/// Check that the branch now has this commit, or say why it is not certain.
+///
+/// Git's success alone does not show it: another branch may have been checked
+/// out just before the merge, and a hook can move the branch back.
+fn check(git: &Git, target: &PullTarget, commit: &CommitId) -> Result<(), Clean> {
+    let branch = format!("{BRANCH_REFS}{}", target.branch());
+    let args = ["merge-base", "--is-ancestor", commit.as_str(), &branch];
+    let out = status::for_reading(git).run(&target.repo().path, &args, Some(READ_LIMIT));
+    match out.map(|out| out.end) {
+        Ok(End::Exited(0)) => Ok(()),
+        Ok(End::Exited(NOT_AN_ANCESTOR)) => Err(Clean::new(&format!(
+            "Git reported success, but {} does not have these commits. \
+             Look at the repo before you go on.",
+            target.branch()
+        ))),
+        _ => Err(Clean::new(NOT_CHECKED)),
+    }
 }
 
 /// The arguments that fast-forward to this commit.
 ///
-/// `--ff-only` wins over `merge.ff`, and `--no-autostash` over
-/// `merge.autoStash`, which would move uncommitted changes out of the way and
-/// can leave conflicts when it puts them back.
-fn merge_args(commit: &CommitId) -> [&str; 4] {
-    ["merge", "--ff-only", "--no-autostash", commit.as_str()]
+/// Each flag wins over the config, `branch.<name>.mergeOptions` included.
+fn merge_args(commit: &CommitId) -> [&str; 6] {
+    [
+        "merge",
+        // Keeps `merge.ff` from making a merge commit.
+        "--ff-only",
+        // Keeps the changes from being staged with the branch left where it was.
+        "--no-squash",
+        // Keeps uncommitted changes from being moved out of the way, which can
+        // leave conflicts when git puts them back.
+        "--no-autostash",
+        // Keeps an incoming file from replacing an ignored one, which git does
+        // by default and without a word.
+        "--no-overwrite-ignore",
+        commit.as_str(),
+    ]
 }
 
 /// What became of a merge of `count` commits, and what to show about it.
@@ -61,7 +108,7 @@ fn result(count: usize, out: std::io::Result<GitOutput>) -> (Outcome, Vec<Clean>
             Outcome::PullFailed
         }
         End::Stopped | End::TimedOut => {
-            output.push(Clean::new("Stopped."));
+            output.push(Clean::new(STOPPED));
             Outcome::PullFailed
         }
     };
@@ -79,7 +126,14 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             merge_args(&CommitId::parse(id).unwrap()),
-            ["merge", "--ff-only", "--no-autostash", id]
+            [
+                "merge",
+                "--ff-only",
+                "--no-squash",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                id
+            ]
         );
     }
 
@@ -105,7 +159,11 @@ mod tests {
                 failed,
                 "git failed with exit code 128.",
             ),
-            (out(End::Stopped, "a\n", ""), failed, "a|Stopped."),
+            (
+                out(End::Stopped, "a\n", ""),
+                failed,
+                &format!("a|{STOPPED}"),
+            ),
             (
                 Err(Error::new(ErrorKind::NotFound, "no such file")),
                 failed,

@@ -246,6 +246,11 @@ impl PullTarget {
     pub fn repo(&self) -> &Repo {
         &self.repo
     }
+
+    /// The local branch, without `refs/heads/`. Untrusted text.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
 }
 
 /// What a read found.
