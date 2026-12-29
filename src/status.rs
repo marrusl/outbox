@@ -362,7 +362,7 @@ pub fn summary_line(statuses: &[RepoStatus]) -> Option<String> {
 }
 
 /// "1 repo", "2 repos".
-fn counted(count: usize, thing: &str) -> String {
+pub(crate) fn counted(count: usize, thing: &str) -> String {
     let ending = if count == 1 { "" } else { "s" };
     format!("{count} {thing}{ending}")
 }

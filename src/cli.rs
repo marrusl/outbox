@@ -661,7 +661,7 @@ fn reasons(statuses: &[RepoStatus]) -> Vec<String> {
 }
 
 /// Most commits to push first, then by name.
-fn sort(statuses: &mut [RepoStatus]) {
+pub(crate) fn sort(statuses: &mut [RepoStatus]) {
     statuses.sort_by_cached_key(|status| {
         let label = status.repo.label.as_str().to_lowercase();
         // The path only keeps the order fixed for labels that look the same.

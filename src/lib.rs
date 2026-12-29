@@ -20,3 +20,4 @@ pub mod remote;
 pub mod setup;
 pub mod status;
 pub mod text;
+pub mod tui;
