@@ -94,9 +94,12 @@ jobs:
           previous=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)
           git log --format='- %s' "${previous:+$previous..}$GITHUB_SHA" > notes.md
           # Last, so that little time is left for the tag to move. For an annotated
-          # tag the second line, with ^{}, names the commit.
+          # tag the name with ^{} has the commit. Only these two names count: git
+          # also lists every ref that ends in one of them.
           tag=refs/tags/$GITHUB_REF_NAME
-          tagged=$(git ls-remote origin "$tag" "$tag^{}" | tail -1 | cut -f1)
+          tagged=$(git ls-remote origin "$tag" "$tag^{}" |
+            awk -v tag="$tag" '$2 == tag { own = $1 } $2 == tag "^{}" { commit = $1 }
+              END { print (commit != "" ? commit : own) }')
           if [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "::error::$GITHUB_REF_NAME is now at ${tagged:-no commit}, but $GITHUB_SHA was checked"
             exit 1
