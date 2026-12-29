@@ -496,7 +496,8 @@ fn the_first_run_saves_and_ctrl_c_does_not() {
     t.wait_for("Save to ~/.config/outbox/config.toml? [Y/n] ");
     thread::sleep(SETTLE);
     t.send("\n");
-    t.wait_for("Saved. Try \"outbox status\".");
+    t.wait_screen("Everything is pushed");
+    t.send("q");
     assert_eq!(t.exit_code(), 0);
     let source = Source {
         path: config,
@@ -575,8 +576,10 @@ fn an_enter_typed_before_the_save_question_saves_nothing() {
         assert!(raw.ends_with(question), "{mode}: {raw}");
         assert!(!w.path().join(".config").exists(), "{mode}");
         t.send("\n");
+        t.wait_screen("Everything is pushed");
+        t.send("q");
         assert_eq!(t.exit_code(), 0, "{mode}");
-        let saved = format!("{question}{enter}Saved. ");
+        let saved = format!("{question}{enter}");
         assert!(t.raw().contains(&saved), "{mode}: {}", t.raw());
         assert!(config.exists(), "{mode}");
     }

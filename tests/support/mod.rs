@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,10 @@ use outbox::discover::Repo;
 use outbox::git::{CommitId, Git, own_session};
 use outbox::text::Clean;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use rustix::termios::{OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
+use rustix::process::{Pid, Signal, kill_process};
+use rustix::termios::{
+    OptionalActions, SpecialCodeIndex, Winsize, tcgetattr, tcsetattr, tcsetwinsize,
+};
 
 /// Git settings for every test. No upkeep, so git leaves no process behind.
 const GIT_CONFIG: &str = "\
@@ -250,6 +254,8 @@ pub struct Term {
     closing: Arc<AtomicBool>,
     /// The program's side of the terminal.
     tty: PathBuf,
+    cols: u16,
+    rows: u16,
 }
 
 impl Term {
@@ -314,6 +320,8 @@ impl Term {
             reader: Some(reader),
             closing,
             tty,
+            cols,
+            rows,
         }
     }
 
@@ -328,6 +336,53 @@ impl Term {
             );
             thread::sleep(TERM_POLL);
         }
+    }
+
+    /// What the terminal shows now. After `resize`, right only once the program
+    /// has drawn everything again.
+    pub fn screen(&self) -> vt100::Screen {
+        let size = |cells| NonZero::new(cells).unwrap();
+        let mut parser = vt100::Parser::new(size(self.rows), size(self.cols), 0);
+        parser.process(&self.seen.lock().unwrap());
+        parser.screen().clone()
+    }
+
+    /// Wait up to 10 seconds for text to be on the drawn screen, or panic with what is.
+    pub fn wait_screen(&self, text: &str) {
+        let started = Instant::now();
+        while !self.screen().contents().contains(text) {
+            assert!(
+                started.elapsed() < TERM_WAIT,
+                "no {text:?} on the screen:\n{}\nraw: {:?}",
+                self.screen().contents(),
+                self.raw()
+            );
+            thread::sleep(TERM_POLL);
+        }
+    }
+
+    /// Give the window another size, as dragging its edge does.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let tty = File::open(&self.tty).unwrap();
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        (self.cols, self.rows) = (cols, rows);
+        tcsetwinsize(tty, size).unwrap();
+    }
+
+    /// The program's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.process_id().unwrap()
+    }
+
+    /// Send the program a signal. It may be gone already.
+    pub fn signal(&self, signal: Signal) {
+        let pid = Pid::from_raw(self.pid().try_into().unwrap()).unwrap();
+        let _ = kill_process(pid, signal);
     }
 
     /// Type these keys.

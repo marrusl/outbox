@@ -110,7 +110,7 @@ impl Theme {
 
 /// What to name when there are no repos. The paths are shown as they are here,
 /// so with `~` for the home folder.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Empty {
     /// The config file.
     pub config: PathBuf,
@@ -992,7 +992,10 @@ mod tests {
     #[test]
     fn any_size_draws() {
         let mut fetching = App::new();
-        fetching.update(Msg::Loaded(vec![sample("api", 3, 0), sample("web", 0, 0)]));
+        fetching.update(Msg::Loaded(
+            vec![sample("api", 3, 0), sample("web", 0, 0)],
+            Empty::default(),
+        ));
         let empty = Empty {
             config: format!("/{}", "c".repeat(3000)).into(),
             roots: vec![("/\u{65e5}".into(), 0); 200],

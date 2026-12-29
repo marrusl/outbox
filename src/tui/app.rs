@@ -11,6 +11,7 @@ use crate::cli::sort;
 use crate::remote::PageUrl;
 use crate::status::{Block, Commit, RepoStatus, counted};
 use crate::text::Clean;
+use crate::tui::view::Empty;
 
 const ALREADY_REFRESHING: &str = "Already refreshing.";
 
@@ -27,8 +28,9 @@ pub enum Screen {
 pub enum Msg {
     /// A key was pressed, held or released.
     Key(KeyEvent),
-    /// Repos found and read from local data. Fetches follow.
-    Loaded(Vec<RepoStatus>),
+    /// Repos found and read from local data, and where they were looked for.
+    /// Fetches follow.
+    Loaded(Vec<RepoStatus>, Empty),
     /// The config could not be read on `r`.
     LoadFailed(Clean),
     /// One repo's fetch ended, well or not, and the repo was read again.
@@ -46,6 +48,8 @@ pub enum Effect {
     Open(PageUrl),
     /// Leave the program.
     Quit,
+    /// Leave the program because of Ctrl+C, which has its own exit code.
+    Interrupt,
 }
 
 /// One repo in the table.
@@ -83,6 +87,8 @@ pub struct App {
     load_error: Option<Clean>,
     /// Said once, until the next key.
     notice: Option<String>,
+    /// Where the last `Loaded` looked for repos.
+    searched: Option<Empty>,
 }
 
 impl Default for App {
@@ -106,6 +112,7 @@ impl App {
             loading: true,
             load_error: None,
             notice: None,
+            searched: None,
         }
     }
 
@@ -126,7 +133,10 @@ impl App {
                 self.notice = None;
                 effects.extend(self.key(key));
             }
-            Msg::Loaded(statuses) => self.loaded(statuses),
+            Msg::Loaded(statuses, searched) => {
+                self.searched = Some(searched);
+                self.loaded(statuses);
+            }
             Msg::LoadFailed(why) => {
                 self.loading = false;
                 self.load_error = Some(why);
@@ -153,6 +163,12 @@ impl App {
     /// The highlighted row. None only if there are no rows.
     pub fn current(&self) -> Option<&Row> {
         self.rows.get(self.cursor)
+    }
+
+    /// Where the last refresh that found its config looked for repos. None
+    /// before the first.
+    pub fn searched(&self) -> Option<&Empty> {
+        self.searched.as_ref()
     }
 
     /// The right pane's commits in order: to push, to pull, or the latest.
@@ -279,7 +295,7 @@ impl App {
     /// Act on a key.
     fn key(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            return Some(Effect::Quit);
+            return Some(Effect::Interrupt);
         }
         // Shift is part of typing an uppercase letter. With anything else held,
         // the key is not the plain one.
@@ -421,7 +437,7 @@ pub(super) mod tests {
 
     /// Send `Loaded`, then `Fetched` for each repo.
     fn load(app: &mut App, statuses: &[RepoStatus]) {
-        app.update(Msg::Loaded(statuses.to_vec()));
+        app.update(Msg::Loaded(statuses.to_vec(), Empty::default()));
         for status in statuses {
             fetched(app, status.clone());
         }
@@ -490,12 +506,15 @@ pub(super) mod tests {
     #[test]
     fn orders_by_work_and_does_not_move_on_fetch() {
         let mut a = App::new();
-        a.update(Msg::Loaded(vec![
-            sample("b", 0, 0),
-            sample("a", 0, 0),
-            sample("c", 1, 0),
-            sample("d", 5, 0),
-        ]));
+        a.update(Msg::Loaded(
+            vec![
+                sample("b", 0, 0),
+                sample("a", 0, 0),
+                sample("c", 1, 0),
+                sample("d", 5, 0),
+            ],
+            Empty::default(),
+        ));
         assert_eq!(order(&a), ["d", "c", "a", "b"]);
         a.update(Msg::Fetched(Box::new(sample("b", 9, 2))));
         assert_eq!(order(&a), ["d", "c", "a", "b"]);
@@ -507,16 +526,18 @@ pub(super) mod tests {
         let mut a = app(&[sample("a", 3, 0), sample("b", 2, 0), sample("c", 1, 0)]);
         press(&mut a, "Down Space");
         assert_eq!(press(&mut a, "r"), [Effect::Refresh]);
-        a.update(Msg::Loaded(vec![
-            sample("b", 1, 0),
-            sample("c", 9, 0),
-            sample("new", 5, 0),
-        ]));
+        a.update(Msg::Loaded(
+            vec![sample("b", 1, 0), sample("c", 9, 0), sample("new", 5, 0)],
+            Empty::default(),
+        ));
         assert_eq!(label(&a), "b");
         assert_eq!(selected(&a), ["b"]);
         let mut a = app(&[sample("a", 3, 0), sample("b", 2, 0), sample("c", 1, 0)]);
         press(&mut a, "Down r");
-        a.update(Msg::Loaded(vec![sample("a", 3, 0), sample("c", 1, 0)]));
+        a.update(Msg::Loaded(
+            vec![sample("a", 3, 0), sample("c", 1, 0)],
+            Empty::default(),
+        ));
         assert_eq!(label(&a), "c"); // the next row after a vanished one
 
         // A second `api` appears, so the first one's label grows. Its path says it is the same repo.
@@ -524,11 +545,10 @@ pub(super) mod tests {
         press(&mut a, "Space r");
         let mut renamed = sample("api", 1, 0);
         renamed.repo.label = Clean::new("one/api");
-        a.update(Msg::Loaded(vec![
-            sample("two/api", 9, 0),
-            renamed,
-            sample("web", 0, 0),
-        ]));
+        a.update(Msg::Loaded(
+            vec![sample("two/api", 9, 0), renamed, sample("web", 0, 0)],
+            Empty::default(),
+        ));
         assert_eq!(label(&a), "one/api");
         assert_eq!(selected(&a), ["one/api"]);
     }
@@ -561,7 +581,7 @@ pub(super) mod tests {
         a.set_layout(false, 5);
         press(&mut a, "Tab");
         assert_eq!(a.screen, Screen::Commits);
-        assert_eq!(press(&mut a, "^C"), [Effect::Quit]);
+        assert_eq!(press(&mut a, "^C"), [Effect::Interrupt]);
         press(&mut a, "Esc");
         assert_eq!(press(&mut a, "q"), [Effect::Quit]);
     }
@@ -650,7 +670,7 @@ pub(super) mod tests {
         let keys = "Up Down k j g G PgUp PgDn Space a Enter Tab o ? ? Esc";
         assert_eq!(press(&mut a, keys), []);
         assert_eq!(a.status_line(), "Looking for repos.");
-        a.update(Msg::Loaded(vec![]));
+        a.update(Msg::Loaded(vec![], Empty::default()));
         for two_panes in [false, true] {
             a.set_layout(two_panes, 5);
             assert_eq!(press(&mut a, keys), []);
@@ -663,7 +683,7 @@ pub(super) mod tests {
         // Every repo goes away while its commits are open.
         let mut a = app(&[sample("a", 1, 0), sample("b", 1, 0)]);
         press(&mut a, "G Enter r");
-        a.update(Msg::Loaded(vec![]));
+        a.update(Msg::Loaded(vec![], Empty::default()));
         assert_eq!((a.cursor, a.screen), (0, Screen::Repos));
         assert_eq!(press(&mut a, "q"), [Effect::Quit]);
     }
@@ -672,7 +692,10 @@ pub(super) mod tests {
     fn a_vanished_repo_closes_its_commits() {
         let mut a = app(&[sample("a", 3, 0), sample("b", 3, 0), sample("c", 1, 0)]);
         press(&mut a, "G Enter r");
-        a.update(Msg::Loaded(vec![sample("a", 3, 0), sample("b", 3, 0)]));
+        a.update(Msg::Loaded(
+            vec![sample("a", 3, 0), sample("b", 3, 0)],
+            Empty::default(),
+        ));
         assert_eq!(label(&a), "b"); // the last row vanished
         assert_eq!(a.screen, Screen::Repos);
         assert_eq!(a.status_line(), "c is no longer in the list.");
@@ -688,7 +711,7 @@ pub(super) mod tests {
         let two = [sample("a", 1, 0), sample("b", 1, 0)];
         let mut a = App::new();
         assert_eq!(press(&mut a, "r"), []); // opening is a refresh too
-        a.update(Msg::Loaded(two.to_vec()));
+        a.update(Msg::Loaded(two.to_vec(), Empty::default()));
         assert_eq!(a.status_line(), "Already refreshing.");
         assert_eq!(press(&mut a, "j"), []);
         assert_eq!(a.status_line(), "Fetching 0 of 2.");
@@ -703,7 +726,7 @@ pub(super) mod tests {
         // A late result does not end a refresh that is still finding repos.
         fetched(&mut a, two[0].clone());
         assert_eq!(press(&mut a, "r"), []);
-        a.update(Msg::Loaded(vec![]));
+        a.update(Msg::Loaded(vec![], Empty::default()));
         assert_eq!(press(&mut a, "r"), [Effect::Refresh]);
     }
 
@@ -735,7 +758,10 @@ pub(super) mod tests {
         fetched(&mut a, sample("a", 8, 0));
         assert_eq!(place(&a), (7, 3));
         press(&mut a, "r");
-        a.update(Msg::Loaded(vec![sample("a", 2, 0), sample("b", 1, 0)]));
+        a.update(Msg::Loaded(
+            vec![sample("a", 2, 0), sample("b", 1, 0)],
+            Empty::default(),
+        ));
         assert_eq!((label(&a), place(&a)), ("a", (1, 0)));
         // The same repo keeps its place, another one starts at the top.
         press(&mut a, "Esc k Enter");
@@ -804,6 +830,6 @@ pub(super) mod tests {
         assert!(!a.help);
         press(&mut a, "Enter ? Esc");
         assert_eq!(a.screen, Screen::Commits);
-        assert_eq!(press(&mut a, "? ^C"), [Effect::Quit]);
+        assert_eq!(press(&mut a, "? ^C"), [Effect::Interrupt]);
     }
 }

@@ -196,6 +196,15 @@ impl Stop {
         *over = true;
     }
 
+    /// While this is held, no signal ends the program from the listening thread,
+    /// which would skip every cleanup. Whoever holds it has to look at the level
+    /// often, and must not call `exit_on_signal`, which would wait for ever.
+    ///
+    /// None if the git work is over or a signal is ending the program already.
+    pub(crate) fn hold(&self) -> Option<impl Drop + '_> {
+        self.git_may_run()
+    }
+
     /// Permission to run a git, held for as long as it runs. None once the git
     /// work is over.
     fn git_may_run(&self) -> Option<RwLockReadGuard<'_, bool>> {
@@ -212,7 +221,7 @@ impl Stop {
     /// Ctrl+C calls `request()`; TERM and HUP call `now()`. After
     /// `exit_on_signal`, each of them ends the program with this code. So does
     /// one that comes when the level is `Now` already, unless a git runs, which
-    /// has to be ended first.
+    /// has to be ended first, or something has a `hold`.
     pub fn listen(&self, code: u8) -> std::io::Result<()> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
         let stop = self.clone();

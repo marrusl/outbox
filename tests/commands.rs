@@ -644,11 +644,12 @@ fn wait_for(file: &Path) {
 }
 
 #[test]
-fn what_is_not_built_says_so() {
+fn the_full_screen_view_needs_a_terminal() {
     let w = World::new();
     let c = w.config("");
     let out = w.outbox(&["--config", c.to_str().unwrap()]);
-    let want = "The full screen view is not built yet. Try \"outbox status\".\n";
+    let want =
+        "outbox: the full screen view needs a terminal. Without one, try \"outbox status\".\n";
     assert_eq!(
         (code(&out), text(&out).as_str(), errors(&out).as_str()),
         (2, "", want)

@@ -23,6 +23,7 @@ use crate::push::PushPlan;
 use crate::setup::setup;
 use crate::status::{Block, RepoStatus, row, summary_line};
 use crate::text::{Clean, width};
+use crate::tui;
 
 /// Exit code: everything asked for was done, or there was nothing to do.
 pub const DONE: u8 = 0;
@@ -178,25 +179,35 @@ fn source(explicit: Option<&Path>, first_run: Option<&Path>) -> Option<Source> {
 /// terminal, and not if `--config` named a file: a missing one there is more
 /// likely a typing mistake.
 fn open(source: &Source, explicit: bool, out: &mut dyn Write) -> u8 {
+    let at_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     match source.load() {
-        Err(ConfigError::Missing(_))
-            if !explicit && io::stdin().is_terminal() && io::stdout().is_terminal() =>
-        {
-            ask_for_config(source, out)
-        }
+        Err(ConfigError::Missing(_)) if !explicit && at_terminal => ask_for_config(source, out),
         Err(error) => {
             complain(&config_problem(&error, source));
             USAGE
         }
-        Ok(_) => {
-            complain("The full screen view is not built yet. Try \"outbox status\".");
+        Ok(_) if !at_terminal => {
+            complain(
+                "outbox: the full screen view needs a terminal. \
+                 Without one, try \"outbox status\".",
+            );
             USAGE
         }
+        Ok(_) => view(source),
     }
 }
 
-/// The first run. Nothing listens for Ctrl+C yet, so it ends the program the
-/// normal way.
+/// The full screen view. Whatever went wrong is said once the screen is back.
+fn view(source: &Source) -> u8 {
+    tui::run(source.clone()).unwrap_or_else(|error| {
+        complain(&format!("outbox: the full screen view ended: {error}"));
+        INCOMPLETE
+    })
+}
+
+/// The first run, and the full screen view once a config is saved. Nothing
+/// listens for Ctrl+C during the questions, so it ends the program the normal
+/// way.
 fn ask_for_config(source: &Source, out: &mut dyn Write) -> u8 {
     let cwd = std::env::current_dir().ok();
     let saved = own_stdin().and_then(|stdin| {
@@ -207,7 +218,7 @@ fn ask_for_config(source: &Source, out: &mut dyn Write) -> u8 {
         setup(source, cwd.as_deref(), &mut input, &mut discard_typed, out)
     });
     match saved {
-        Ok(true) => print(out, "Saved. Try \"outbox status\".\n", DONE),
+        Ok(true) => view(source),
         Ok(false) => INCOMPLETE,
         Err(error) => {
             let path = short_path(&source.path, &source.home);
@@ -717,7 +728,7 @@ pub(crate) fn no_repos(roots: impl Iterator<Item = (Clean, u8)>, config: &Clean)
 }
 
 /// A path with `~` for the home folder.
-fn short_path(path: &Path, home: &Path) -> Clean {
+pub(crate) fn short_path(path: &Path, home: &Path) -> Clean {
     match path.strip_prefix(home) {
         Ok(rest) => Clean::new(&format!("~/{}", rest.display())),
         Err(_) => Clean::new(&path.to_string_lossy()),
