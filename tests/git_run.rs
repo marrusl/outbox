@@ -129,37 +129,54 @@ fn stopping_ends_the_whole_group_even_if_term_is_ignored() {
     assert!(!probe.status.success());
 }
 
-#[test]
-fn a_git_that_finishes_while_being_stopped_counts_as_finished() {
-    let w = World::new();
-    let (bin, ready) = (w.path().join("bin"), w.path().join("ready"));
+/// Run a shell script in place of git, and ask it to stop once it has made the
+/// file `ready` in its folder.
+fn stop_when_ready(w: &World, script: &str) -> End {
+    let bin = w.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    // A stand-in for git that is always just about to finish when TERM comes.
-    let script = format!(
-        "#!/bin/sh\ntrap 'exit 0' TERM\nsleep 60 &\necho >'{}'\nwait\n",
-        ready.display()
-    );
-    executable(&bin.join("git"), &script);
+    executable(&bin.join("git"), &format!("#!/bin/sh\n{script}\n"));
     let mut env = w.env();
-    env.push((
-        "PATH".into(),
-        format!("{}:/usr/bin:/bin", bin.display()).into(),
-    ));
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    env.push(("PATH".into(), path.into()));
+    env.push(("WORLD".into(), w.path().into()));
 
     let stop = Stop::default();
     let later = stop.clone();
+    let ready = w.path().join("ready");
     thread::spawn(move || {
         while !ready.exists() {
             thread::sleep(Duration::from_millis(10));
         }
         later.now()
     });
-    let out = Git::with_env(env)
-        .ending_with(&stop)
-        .run(&w.path(), &[], Some(Duration::from_secs(10)))
-        .unwrap();
-    assert!(stop.level() == StopLevel::Now);
-    assert_eq!(out.end, End::Exited(0));
+    let git = Git::with_env(env).ending_with(&stop);
+    let limit = Some(Duration::from_secs(10));
+    let end = git.run(&w.path(), &[], limit).unwrap().end;
+    assert_eq!(stop.level(), StopLevel::Now, "it ended before the stop");
+    end
+}
+
+#[test]
+fn a_git_that_finishes_while_being_stopped_counts_as_finished() {
+    let w = World::new();
+    let script = r#"trap 'exit 0' TERM; sleep 60 & echo >"$WORLD/ready"; wait"#;
+    assert_eq!(stop_when_ready(&w, script), End::Exited(0));
+}
+
+#[test]
+fn a_stopped_git_keeps_its_id_while_its_group_lives() {
+    let w = World::new();
+    // TERM ends the main process. The one it left in its group outlives TERM
+    // and looks a little later whether the main process's id, $$, is still taken.
+    let script = r#"
+        (
+            trap 'sleep 0.5; kill -0 $$ && echo >"$WORLD/taken"' TERM
+            echo >"$WORLD/ready"
+            while :; do sleep 0.1; done
+        ) &
+        wait"#;
+    assert_eq!(stop_when_ready(&w, script), End::Stopped);
+    assert!(w.path().join("taken").exists());
 }
 
 #[test]
@@ -170,12 +187,16 @@ fn a_colon_in_the_parent_path_is_refused() {
     std::fs::create_dir_all(broken.join(".git")).unwrap();
     let link = w.path().join("link");
     symlink(&broken, &link).unwrap();
-    for dir in [broken, link] {
-        let result = w.git().run(&dir, &["rev-parse", "--show-toplevel"], None);
+    for dir in [&broken, &link] {
+        let result = w.git().run(dir, &["rev-parse", "--show-toplevel"], None);
         let error = result.expect_err("git climbed out to the enclosing repo");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(error.to_string().contains("\":\""), "{error}");
     }
+    let stop = Stop::default();
+    stop.now();
+    let stopped = w.git().ending_with(&stop).run(&broken, &["status"], None);
+    assert_eq!(stopped.unwrap().end, End::Stopped);
 }
 
 #[test]

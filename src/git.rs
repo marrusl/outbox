@@ -199,6 +199,14 @@ impl GitOutput {
     pub fn ok(&self) -> bool {
         self.end == End::Exited(0)
     }
+
+    fn never_started(end: End) -> Self {
+        Self {
+            end,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
 }
 
 /// Runs git, with extra environment variables in tests.
@@ -242,27 +250,39 @@ impl Git {
         args: &[&str],
         limit: Option<Duration>,
     ) -> std::io::Result<GitOutput> {
+        // Also checked before the start below. Here it comes ahead of any
+        // complaint about the folder.
+        if self.stopped() {
+            return Ok(GitOutput::never_started(End::Stopped));
+        }
         let started = Instant::now();
         let mut command = self.command(dir, args)?;
         let mut child = {
             let _starting = match self.wait_to_start(started, limit) {
                 Ok(guard) => guard,
-                Err(end) => {
-                    return Ok(GitOutput {
-                        end,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                    });
-                }
+                Err(end) => return Ok(GitOutput::never_started(end)),
             };
             command.spawn()?
         };
-        let result = self.watch(&mut child, started, limit);
-        if result.is_err() {
-            // The first error is the one to report.
-            let _ = stop_group(&mut child);
-        }
-        result
+        let readers = Reader::start(child.stdout.take())
+            .and_then(|stdout| Ok((stdout, Reader::start(child.stderr.take())?)));
+        let (stdout, stderr) = match readers {
+            Ok(readers) => readers,
+            Err(error) => {
+                // The first error is the one to report.
+                let _ = stop_group(&mut child);
+                return Err(error);
+            }
+        };
+        let end = self.watch(&mut child, started, limit)?;
+        // The group is not signalled when git ends by itself: git's credential
+        // cache daemon lives in it and is meant to outlive the command.
+        let deadline = Instant::now() + PIPE_GRACE;
+        Ok(GitOutput {
+            end,
+            stdout: stdout.finish(deadline),
+            stderr: stderr.finish(deadline),
+        })
     }
 
     /// Take the turn to start a git, or say why there is no longer a reason to.
@@ -332,38 +352,29 @@ impl Git {
         Ok(command)
     }
 
-    /// Wait for the child to end, or end it. The child is reaped unless this
-    /// returns an error.
+    /// Wait for the child to end, or end it. An error comes from the wait
+    /// itself: the child can no longer be waited for, so its id may belong to
+    /// something else by now, and nothing may be signalled after it.
     fn watch(
         &self,
         child: &mut Child,
         started: Instant,
         limit: Option<Duration>,
-    ) -> std::io::Result<GitOutput> {
-        let stdout = Reader::start(child.stdout.take())?;
-        let stderr = Reader::start(child.stderr.take())?;
-        let end = loop {
+    ) -> std::io::Result<End> {
+        loop {
             if let Some(status) = child.try_wait()? {
-                break exited(status);
+                return Ok(exited(status));
             }
             if let Some(end) = self.cut_short(started, limit) {
                 let status = stop_group(child)?;
-                break if status.success() {
+                return Ok(if status.success() {
                     exited(status)
                 } else {
                     end
-                };
+                });
             }
             thread::sleep(POLL);
-        };
-        // The group is not signalled when git ends by itself: git's credential
-        // cache daemon lives in it and is meant to outlive the command.
-        let deadline = Instant::now() + PIPE_GRACE;
-        Ok(GitOutput {
-            end,
-            stdout: stdout.finish(deadline),
-            stderr: stderr.finish(deadline),
-        })
+        }
     }
 }
 
@@ -390,19 +401,19 @@ pub fn own_session(command: &mut Command) {
 
 /// End everything in the child's group and reap the child: TERM first, then
 /// KILL for whatever is left after `KILL_AFTER`. Returns how the child ended.
+///
+/// The child must not have been reaped yet, and is reaped here only after the
+/// last signal. Until then its id, which is also the group's, cannot be given
+/// to a new process, so a signal cannot reach a stranger. The cost is on Linux,
+/// where a dead, unreaped child still counts as a member: every stop there
+/// lasts the full `KILL_AFTER`.
 fn stop_group(child: &mut Child) -> std::io::Result<ExitStatus> {
     let group = Pid::from_child(child);
     // Signals can fail only because the group is already gone.
     let _ = kill_process_group(group, Signal::TERM);
     let deadline = Instant::now() + KILL_AFTER;
     loop {
-        // Reap the child before looking at its group. On Linux a dead, unreaped
-        // child still counts as a member, so every stop would last the full
-        // KILL_AFTER. Reaping does not free the group's id for reuse: it stays
-        // taken while any member lives. Once the last one is gone the next look
-        // is at most one POLL away, too soon for the id to come round again.
-        let _ = child.try_wait();
-        // Any error means the group is gone: macOS answers EPERM, not ESRCH,
+        // Any error means nothing in the group is alive: macOS answers EPERM
         // for a group of dead processes.
         if test_kill_process_group(group).is_err() {
             break;
