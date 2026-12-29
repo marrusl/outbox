@@ -77,6 +77,12 @@ fn hosted(address: &str) -> Option<RemoteAddr> {
             }
             // A `?` or `#` ends the host too, and then no path follows it.
             let (authority, path) = rest.split_at(rest.find(['/', '?', '#'])?);
+            // Git decodes a URL before it splits it, so an encoded `/` or `@`
+            // would have it connect to another host than the one read here. It
+            // does not decode the short form below.
+            if authority.contains('%') {
+                return None;
+            }
             (authority, path.strip_prefix('/')?)
         }
         // The short SSH form. A slash before the colon makes it a local path.
@@ -88,11 +94,6 @@ fn hosted(address: &str) -> Option<RemoteAddr> {
             (authority, path.strip_prefix('/').unwrap_or(path))
         }
     };
-    // Git decodes a URL before it splits it, so an encoded `/` or `@` would have
-    // it connect to another host than the one read here.
-    if authority.contains('%') {
-        return None;
-    }
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_login, host)| host);
@@ -198,6 +199,30 @@ mod tests {
             })
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_short_address_is_not_decoded() {
+        // Git hands the login and host of this form to SSH as written, so an
+        // encoded login does not change which host is used.
+        for address in [
+            "token%2Fsecret@github.com:example/api",
+            "example.com%2F@github.com:example/api",
+        ] {
+            let parsed = RemoteAddr::parse(address);
+            let page = parsed.page(None);
+            assert_eq!(
+                (parsed.label().as_str(), page.as_ref().map(PageUrl::as_str)),
+                ("example/api", Some("https://github.com/example/api")),
+                "{address}"
+            );
+            assert!(matches!(parsed, RemoteAddr::Hosted { .. }), "{address}");
+        }
+        // In the host itself a `%` is still no host.
+        let address = "git@git%68ub.com:example/api";
+        let parsed = RemoteAddr::parse(address);
+        assert_eq!(parsed, RemoteAddr::Other(address.into()));
+        assert_eq!(parsed.page(None), None);
     }
 
     #[test]
