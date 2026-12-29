@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use clap::CommandFactory;
 
 use crate::config::{Config, ConfigError, EXAMPLE, Root, Source};
-use crate::discover::{Repo, closest, discover, resolve};
+use crate::discover::{NameError, Repo, closest, discover, resolve};
 use crate::fetch::{fetch_all, read_all};
 use crate::git::{Git, Stop};
 use crate::platform::config_path;
@@ -139,6 +139,10 @@ fn print(out: &mut dyn Write, text: &str, code: u8) -> u8 {
 }
 
 /// `Git` for a command that only reads or fetches: the first Ctrl+C ends it.
+///
+/// Call it once the folder search is done. Until then Ctrl+C has to end the
+/// program the normal way, because nothing else can end a search that hangs on
+/// a network folder.
 fn stoppable_git() -> io::Result<Git> {
     let stop = Stop::default();
     stop.listen()?;
@@ -147,22 +151,26 @@ fn stoppable_git() -> io::Result<Git> {
 
 /// `outbox summary`. It runs in shell greetings, so nothing makes it fail.
 fn summary(source: Option<&Source>, explicit: bool, out: &mut dyn Write) -> u8 {
-    let text = match (source, stoppable_git()) {
-        (Some(source), Ok(git)) => greeting(&git, source, explicit),
-        _ => SETUP_PROBLEM.to_owned(),
-    };
+    let text = source.map_or_else(
+        || SETUP_PROBLEM.to_owned(),
+        |source| greeting(source, explicit),
+    );
     let _ = write_all(out, &text);
     DONE
 }
 
 /// What `summary` prints. Only a config that was named has to be there.
-fn greeting(git: &Git, source: &Source, explicit: bool) -> String {
+fn greeting(source: &Source, explicit: bool) -> String {
     let config = match source.load() {
         Ok(config) => config,
         Err(ConfigError::Missing(_)) if !explicit => return String::new(),
         Err(_) => return SETUP_PROBLEM.to_owned(),
     };
-    let statuses = read_all(git, &discover(&config));
+    let repos = discover(&config);
+    let Ok(git) = stoppable_git() else {
+        return SETUP_PROBLEM.to_owned();
+    };
+    let statuses = read_all(&git, &repos);
     if git.stopped() {
         return String::new();
     }
@@ -179,13 +187,6 @@ fn unreadable(status: &RepoStatus) -> bool {
 
 /// `outbox status`.
 fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
-    let git = match stoppable_git() {
-        Ok(git) => git,
-        Err(error) => {
-            complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
-            return INCOMPLETE;
-        }
-    };
     let config = match source.load() {
         Ok(config) => config,
         Err(error) => {
@@ -194,7 +195,14 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
         }
     };
     let repos = discover(&config);
-    let statuses = if fetch {
+    let git = match stoppable_git() {
+        Ok(git) => git,
+        Err(error) => {
+            complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
+            return INCOMPLETE;
+        }
+    };
+    let mut statuses = if fetch {
         fetch_each(&git, &repos)
     } else {
         read_all(&git, &repos)
@@ -211,7 +219,12 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
     } else {
         DONE
     };
-    print(out, &table(statuses), code)
+    sort(&mut statuses);
+    let code = print(out, &table(&statuses), code);
+    for line in reasons(&statuses) {
+        complain(&line);
+    }
+    code
 }
 
 /// Fetch and read every repo, in the order they finish.
@@ -225,18 +238,47 @@ fn fetch_each(git: &Git, repos: &[Repo]) -> Vec<RepoStatus> {
     receiver.into_iter().collect()
 }
 
-/// The table: most commits to push first, then by name.
-fn table(mut statuses: Vec<RepoStatus>) -> String {
+/// Each reason for a failed read or fetch once, with the first repo it holds for.
+fn reasons(statuses: &[RepoStatus]) -> Vec<String> {
+    let mut found: Vec<(&Clean, &Clean, usize)> = Vec::new();
+    for status in statuses {
+        // One for each repo, the one that the State column shows.
+        let lines = match &status.push {
+            Err(Block::ReadFailed(lines)) => lines,
+            _ => status.fetch_failed.as_deref().unwrap_or_default(),
+        };
+        // Git can begin with an empty line.
+        let Some(reason) = lines.iter().find(|line| !line.as_str().trim().is_empty()) else {
+            continue;
+        };
+        match found.iter_mut().find(|(_, seen, _)| *seen == reason) {
+            Some((_, _, more)) => *more += 1,
+            None => found.push((&status.repo.label, reason, 0)),
+        }
+    }
+    let line = |(label, reason, more)| match more {
+        0 => format!("outbox: {label}: {reason}"),
+        _ => format!("outbox: {label} and {more} more: {reason}"),
+    };
+    found.into_iter().map(line).collect()
+}
+
+/// Most commits to push first, then by name.
+fn sort(statuses: &mut [RepoStatus]) {
     statuses.sort_by_cached_key(|status| {
         let label = status.repo.label.as_str().to_lowercase();
         // The path only keeps the order fixed for labels that look the same.
         (Reverse(count(status)), label, status.repo.path.clone())
     });
+}
+
+/// The table, in the order given.
+fn table(statuses: &[RepoStatus]) -> String {
     let names = statuses.iter().map(|status| status.repo.label.as_str());
     let longest = names.chain([NAME_HEADING]).map(width).max();
     let name_width = longest.unwrap_or_default() + 1;
     let mut lines = row(NAME_HEADING, "push", "pull", "State", name_width) + "\n";
-    for status in &statuses {
+    for status in statuses {
         lines += &row(
             status.repo.label.as_str(),
             &count(status).to_string(),
@@ -292,12 +334,17 @@ fn config_problem(error: &ConfigError, source: &Source) -> String {
 
 /// The message for words that are not a command.
 fn not_a_command(source: &Source, words: &[String]) -> String {
-    let all_repos = source
-        .load()
-        .is_ok_and(|config| resolve(&discover(&config), words).is_ok());
-    if all_repos {
-        let words = Clean::new(&words.join(" "));
-        return format!("outbox: say what to do with them, for example: outbox push {words}");
+    if let Ok(config) = source.load() {
+        match resolve(&discover(&config), words) {
+            Ok(_) => {
+                let words = Clean::new(&words.join(" "));
+                return format!(
+                    "outbox: say what to do with them, for example: outbox push {words}"
+                );
+            }
+            Err(error @ NameError::Ambiguous { .. }) => return format!("outbox: {error}"),
+            Err(NameError::Unknown { .. }) => {}
+        }
     }
     let first = words.first().map_or("", String::as_str);
     let cli = Cli::command();
@@ -360,10 +407,8 @@ mod tests {
             path: dir.path().join("none.toml"),
             home: dir.path().to_owned(),
         };
-        // No git is run, because no config is read.
-        let git = Git::default();
-        assert_eq!(greeting(&git, &source, false), "");
-        assert_eq!(greeting(&git, &source, true), SETUP_PROBLEM);
+        assert_eq!(greeting(&source, false), "");
+        assert_eq!(greeting(&source, true), SETUP_PROBLEM);
     }
 
     #[test]

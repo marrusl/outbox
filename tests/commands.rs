@@ -266,6 +266,113 @@ fn one_interrupt_ends_a_stalled_read() {
     }
 }
 
+#[test]
+fn an_interrupt_during_the_folder_search_ends_it_at_once() {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGINT: i32 = 2;
+
+    let w = World::new();
+    let c = w.path().join("pipe.toml");
+    // Telling this many entries with one name apart takes far longer than the
+    // test waits. It stands in for a folder that does not answer.
+    let names: String = (0..2000).map(|n| format!("\"/gone/{n}/api\",")).collect();
+    for command in ["status", "summary"] {
+        assert!(Command::new("mkfifo").arg(&c).status().unwrap().success());
+        let mut child = w
+            .command(&[command, "--config", c.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Waits until the command has opened it.
+        std::fs::write(&c, format!("repos = [{names}]")).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let interrupted = Instant::now();
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        while child.try_wait().unwrap().is_none() && interrupted.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Does nothing if it has ended.
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(SIGINT), "{command}");
+    }
+}
+
+#[test]
+fn status_says_once_that_git_is_missing() {
+    let w = World::new();
+    for name in ["api", "notes", "website"] {
+        w.repo(name);
+    }
+    let c = w.config("roots = [\"{w}/work\"]");
+    let run = |command: &str| {
+        let mut command = w.command(&[command, "--config", c.to_str().unwrap()]);
+        command.env("PATH", "/nonexistent").output().unwrap()
+    };
+    let out = run("status");
+    assert_eq!(text(&out).matches("read failed").count(), 3);
+    let start = "outbox: api and 2 more: Could not start git: ";
+    assert!(errors(&out).starts_with(start), "{}", errors(&out));
+    assert_eq!((code(&out), errors(&out).lines().count()), (1, 1));
+    assert_eq!(errors(&run("summary")), "");
+}
+
+#[test]
+fn status_gives_each_reason_once_in_the_order_of_the_table() {
+    let w = World::new();
+    for name in ["api", "notes", "website", "zebra"] {
+        let r = w.repo(name);
+        if name != "notes" {
+            w.sh(&r, &["remote", "set-url", "origin", "/gone"]);
+        }
+        if name == "zebra" {
+            w.commit(&r, "two"); // comes first in the table
+        }
+    }
+    let c = w.config("roots = [\"{w}/work\"]");
+    let c = c.to_str().unwrap();
+    let shared = "'/gone' does not appear to be a git repository\n";
+    let out = w.outbox(&["status", "--fetch", "--config", c]);
+    assert_eq!(
+        errors(&out),
+        format!("outbox: zebra and 2 more: fatal: {shared}")
+    );
+    assert_eq!(code(&out), 1);
+
+    std::fs::write(w.path().join("work/api/.git/HEAD"), "nonsense").unwrap();
+    let out = w.outbox(&["status", "--fetch", "--config", c]);
+    let lines = errors(&out);
+    let lines: Vec<_> = lines.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("outbox: zebra and 1 more: "),
+        "{lines:?}"
+    );
+    assert!(lines[1].starts_with("outbox: api: fatal: "), "{lines:?}");
+}
+
+#[test]
+fn a_shared_name_without_a_verb_lists_its_matches() {
+    let w = World::new();
+    w.repo("one/api");
+    w.repo("two/api");
+    let c = w.config("roots = [\"{w}/work\"]");
+    let out = w.outbox(&["api", "--config", c.to_str().unwrap()]);
+    let want = "outbox: \"api\" matches one/api, two/api\n";
+    assert_eq!(
+        (code(&out), text(&out).as_str(), errors(&out).as_str()),
+        (2, "", want)
+    );
+}
+
 /// Wait until this file is there.
 fn wait_for(file: &Path) {
     let started = Instant::now();
