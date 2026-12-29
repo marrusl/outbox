@@ -136,6 +136,21 @@ pub fn repo_at(path: &Path) -> Repo {
     }
 }
 
+/// A repo whose remote is one commit ahead. That commit changes `file`, and
+/// nothing on the local side knows of it.
+pub fn behind(w: &World, name: &str, file: &str) -> PathBuf {
+    let repo = w.repo(name);
+    let remote = w.remote(name);
+    let other = w.path().join("elsewhere").join(name);
+    let (remote_arg, other_arg) = (remote.to_str().unwrap(), other.to_str().unwrap());
+    w.sh(&w.path(), &["clone", "-q", remote_arg, other_arg]);
+    std::fs::write(other.join(file), "theirs\n").unwrap();
+    w.sh(&other, &["add", file]);
+    w.commit(&other, "theirs");
+    w.sh(&other, &["push", "-q"]);
+    repo
+}
+
 /// Records every contact with this repo's remote, which still works.
 /// Returns the number of contacts since its last call.
 pub fn tripwire(w: &World, repo: &Path) -> impl Fn() -> usize {

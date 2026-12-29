@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod discover;
+pub mod fetch;
 pub mod git;
 pub mod platform;
 pub mod remote;
