@@ -60,14 +60,15 @@ const SET_VARIABLES: [(&str, &str); 4] = [
     ("GIT_OPTIONAL_LOCKS", "0"),
 ];
 
-/// Held while a git is started, so that only one starts at a time.
+/// Held while a git or the link opener is started, so that only one starts at
+/// a time.
 ///
 /// Works around the standard library on macOS, which has no `pipe2`: it opens a
 /// pipe and marks it close-on-exec in two steps. A git started by another
 /// thread in between inherits the pipe and keeps it open for its whole life,
 /// and `spawn` or the wait for output here would then last as long as that git.
 /// The two steps are in its `library/std/src/sys/pipe/unix.rs`.
-static STARTING: Mutex<()> = Mutex::new(());
+pub(crate) static STARTING: Mutex<()> = Mutex::new(());
 
 /// A full commit id: 40 or 64 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
