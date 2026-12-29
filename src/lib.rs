@@ -17,5 +17,6 @@ pub mod platform;
 pub mod pull;
 pub mod push;
 pub mod remote;
+pub mod setup;
 pub mod status;
 pub mod text;

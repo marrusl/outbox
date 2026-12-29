@@ -12,7 +12,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use support::{World, behind};
+use support::{Term, World, behind};
 
 /// What `summary` prints when something is wrong with the setup.
 const PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
@@ -756,4 +756,90 @@ fn an_interrupted_pull_starts_no_more() {
     let out = child.wait_with_output().unwrap();
     let want = "api: up to date\nwebsite: not started\n1 up to date, 1 not started.\n";
     assert_eq!((code(&out), text(&out).as_str()), (130, want));
+}
+
+#[test]
+fn only_plain_outbox_in_a_terminal_asks() {
+    let w = World::new();
+    w.repo("api");
+    let path = w.path().join(".config/outbox/config.toml");
+    let p = path.to_str().unwrap();
+    // Without a terminal.
+    for args in [&["--first-run", p][..], &["--first-run", p, "status"]] {
+        let out = w.outbox(args);
+        assert_eq!(code(&out), 2);
+        assert!(
+            errors(&out).starts_with("No config yet. Create "),
+            "{}",
+            errors(&out)
+        );
+        assert_eq!(text(&out), "");
+    }
+    let mut t = Term::outbox(&w, &["--config", p], 100, 30, &[]);
+    assert_eq!(t.exit_code(), 2);
+    assert!(
+        t.raw().contains("No config yet. Create ") && !t.raw().contains("Folders"),
+        "{}",
+        t.raw()
+    );
+    assert!(!w.path().join(".config").exists());
+}
+
+#[test]
+fn a_greeting_and_the_completion_script_need_no_config() {
+    let w = World::new();
+    let path = w.path().join("none.toml");
+    let out = w.outbox(&["--first-run", path.to_str().unwrap(), "summary"]);
+    assert_eq!((code(&out), out.stdout.len(), out.stderr.len()), (0, 0, 0));
+    for args in [
+        &["completions", "fish"][..],
+        &["completions", "fish", "--config", path.to_str().unwrap()],
+    ] {
+        let out = w.outbox(args);
+        assert_eq!(
+            (
+                code(&out),
+                text(&out).starts_with("# fish completion for outbox")
+            ),
+            (0, true)
+        );
+    }
+}
+
+#[test]
+fn a_debug_build_never_looks_for_the_real_config() {
+    let w = World::new();
+    let home = w.path();
+    let path = home.join(".config/outbox/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Reading it would end with another message, "cannot read".
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [&[][..], &["status"], &["summary"], &["api"]] {
+        let mut t = Term::outbox(&w, args, 100, 30, &[("HOME", home.to_str().unwrap())]);
+        assert_eq!(t.exit_code(), 2, "{args:?}");
+        assert!(t.raw().contains("--config"), "{}", t.raw());
+    }
+}
+
+#[test]
+fn every_command_takes_the_first_run_path_for_the_default_one() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]");
+    for (command, want) in [
+        ("__names", "api\n"),
+        ("summary", "1 repo, 1 commit to push\n"),
+        ("status", "  Repo  push pull  State\n  api      1\n"),
+        ("pull", "api: up to date\n1 up to date.\n"),
+    ] {
+        let out = w.outbox(&["--first-run", c.to_str().unwrap(), command]);
+        assert_eq!((code(&out), text(&out).as_str()), (0, want), "{command}");
+    }
 }

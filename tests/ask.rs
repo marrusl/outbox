@@ -1,5 +1,6 @@
-//! `outbox push` in a real terminal: what has to happen before anything is
-//! pushed. Every run names a throwaway config.
+//! The questions in a real terminal: what has to happen before `outbox push`
+//! pushes anything, and before the first run saves a config. Every run names a
+//! throwaway config.
 
 mod support;
 
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use outbox::config::{Root, Source};
 use support::{Term, World, tripwire};
 
 const COLS: u16 = 100;
@@ -452,4 +454,83 @@ fn a_closed_terminal_pushes_nothing_more() {
     assert_ne!(t.exit_code(), 0);
     until("the push is over", || gone(&mark));
     assert!(!pushed(&w, "api") && !pushed(&w, "website"));
+}
+
+#[test]
+fn the_first_run_saves_and_ctrl_c_does_not() {
+    let w = World::new();
+    w.repo("api");
+    let config = w.path().join(".config/outbox/config.toml");
+    // The home folder here is the one that holds `work`.
+    let home = w.path();
+    let home = [("HOME", home.to_str().unwrap())];
+    let start = || {
+        Term::outbox(
+            &w,
+            &["--first-run", config.to_str().unwrap()],
+            COLS,
+            ROWS,
+            &home,
+        )
+    };
+    // Ctrl+C at each question.
+    for typed in ["", "~/work\n"] {
+        let mut t = start();
+        t.wait_for("Folders: ");
+        t.send(typed);
+        if !typed.is_empty() {
+            t.wait_for("[Y/n] ");
+        }
+        t.send("\x03");
+        let end = t.end();
+        // Killed by SIGINT, which a shell reports as 130.
+        assert!(
+            end.signal().is_some_and(|s| s.starts_with("Interrupt")),
+            "{end}"
+        );
+        assert!(!w.path().join(".config").exists());
+    }
+    let mut t = start();
+    t.wait_for("Folders: ");
+    t.send("~/work\n");
+    t.wait_for("Save to ~/.config/outbox/config.toml? [Y/n] ");
+    t.send("\n");
+    t.wait_for("Saved. Try \"outbox status\".");
+    assert_eq!(t.exit_code(), 0);
+    let source = Source {
+        path: config,
+        home: w.path(),
+    };
+    assert_eq!(
+        source.load().unwrap().roots,
+        [Root {
+            path: w.path().join("work"),
+            depth: 3
+        }]
+    );
+}
+
+#[test]
+fn a_first_run_that_saves_nothing_fails() {
+    let w = World::new();
+    w.repo("api");
+    // Leads nowhere, so there is no config, but nothing may be saved over it.
+    std::os::unix::fs::symlink("nowhere", w.path().join("link.toml")).unwrap();
+    let home = w.path();
+    let home = [("HOME", home.to_str().unwrap())];
+    for (config, answer, says) in [
+        ("config.toml", "n\n", "Nothing was saved.\r\n"),
+        ("link.toml", "y\n", "outbox: cannot save ~/link.toml: "),
+    ] {
+        let config = w.path().join(config);
+        let args = ["--first-run", config.to_str().unwrap()];
+        let mut t = Term::outbox(&w, &args, COLS, ROWS, &home);
+        t.wait_for("Folders: ");
+        t.send("~/work\n");
+        t.wait_for("[Y/n] ");
+        t.send(answer);
+        assert_eq!(t.exit_code(), 1);
+        assert!(t.raw().contains(says), "{}", t.raw());
+        assert!(!config.exists());
+    }
 }

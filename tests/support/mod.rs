@@ -60,6 +60,7 @@ impl World {
     pub fn env(&self) -> Vec<(OsString, OsString)> {
         vec![
             ("HOME".into(), self.home().into()),
+            ("XDG_CONFIG_HOME".into(), OsString::new()),
             ("GIT_CONFIG_GLOBAL".into(), self.git_config().into()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
@@ -137,7 +138,6 @@ impl World {
         command
             .args(args)
             .envs(self.env())
-            .env_remove("XDG_CONFIG_HOME")
             .current_dir(self.path())
             .stdin(Stdio::null());
         own_session(&mut command);
@@ -279,7 +279,6 @@ impl Term {
         for (name, value) in world.env() {
             builder.env(name, value);
         }
-        builder.env_remove("XDG_CONFIG_HOME");
         for (name, value) in env {
             builder.env(name, value);
         }
@@ -370,6 +369,11 @@ impl Term {
 
     /// Wait up to 10 seconds for the exit code.
     pub fn exit_code(&mut self) -> u32 {
+        self.end().exit_code()
+    }
+
+    /// Wait up to 10 seconds for the program to end, and say how it did.
+    pub fn end(&mut self) -> portable_pty::ExitStatus {
         let started = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -387,7 +391,7 @@ impl Term {
             assert!(started.elapsed() < TERM_WAIT, "the terminal is still open");
             thread::sleep(TERM_POLL);
         }
-        status.exit_code()
+        status
     }
 }
 

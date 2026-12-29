@@ -19,6 +19,7 @@ use crate::fetch::{fetch_all, read_all};
 use crate::git::{Git, Stop, StopLevel};
 use crate::platform::config_path;
 use crate::push::PushPlan;
+use crate::setup::setup;
 use crate::status::{Block, RepoStatus, row, summary_line};
 use crate::text::{Clean, width};
 
@@ -53,12 +54,27 @@ pub struct Cli {
     /// Use this config file
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// Use this path as the default config location, to test the first run.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true, value_name = "PATH", conflicts_with = "config")]
+    pub first_run: Option<PathBuf>,
     /// What to do. Without one, the full screen view opens.
     #[command(subcommand)]
     pub command: Option<CliCommand>,
     /// Words that are not a command. They only choose the error message.
     #[arg(hide = true)]
     pub words: Vec<String>,
+}
+
+impl Cli {
+    /// The path to use as the default config location. A release build has no
+    /// such option.
+    fn first_run(&self) -> Option<PathBuf> {
+        #[cfg(debug_assertions)]
+        return self.first_run.clone();
+        #[cfg(not(debug_assertions))]
+        None
+    }
 }
 
 /// The plain commands.
@@ -104,23 +120,27 @@ pub enum Shell {
 /// Every command that runs git installs signal handlers for the whole process.
 pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
     let explicit = cli.config.as_deref();
-    // These two serve the shell, and need no `--config` in a debug build: the
-    // script is fixed, and `names` sees to it by itself.
+    let first_run = cli.first_run();
+    // Development must never read the person's own config by accident, or work
+    // out where it is.
+    let refused = cfg!(debug_assertions) && explicit.is_none() && first_run.is_none();
     match cli.command {
+        // The script is fixed, so it needs no config.
         Some(CliCommand::Completions { shell: Shell::Fish }) => {
             return print(out, FISH_SCRIPT, DONE);
         }
-        Some(CliCommand::Names) => return names(explicit, out),
+        // It runs while a person types, so it says nothing.
+        Some(CliCommand::Names) if refused => return DONE,
         _ => {}
     }
-    // Development must never read the person's own config by accident.
-    if cfg!(debug_assertions) && explicit.is_none() {
+    if refused {
         complain("outbox: a debug build needs --config <PATH>");
         return USAGE;
     }
-    match (cli.command, source(explicit)) {
+    match (cli.command, source(explicit, first_run.as_deref())) {
         // Answered above.
-        (Some(CliCommand::Completions { .. } | CliCommand::Names), _) => DONE,
+        (Some(CliCommand::Completions { .. }), _) => DONE,
+        (Some(CliCommand::Names), source) => names(source.as_ref(), out),
         (Some(CliCommand::Summary), source) => summary(source.as_ref(), explicit.is_some(), out),
         (_, None) => {
             complain("outbox: cannot find your home folder");
@@ -129,10 +149,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
         (Some(CliCommand::Status { fetch }), Some(source)) => status(&source, fetch, out),
         (Some(CliCommand::Pull { repos }), Some(source)) => pull(&source, &repos, out),
         (Some(CliCommand::Push { repos }), Some(source)) => push(&source, &repos, out),
-        (None, _) if cli.words.is_empty() => {
-            complain("The full screen view is not built yet. Try \"outbox status\".");
-            USAGE
-        }
+        (None, Some(source)) if cli.words.is_empty() => open(&source, explicit.is_some(), out),
         (None, Some(source)) => {
             complain(&not_a_command(&source, &cli.words));
             USAGE
@@ -142,13 +159,54 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
 
 /// Where the config is. None without a home folder. An empty or relative `HOME`
 /// counts as none, or the config would depend on the current folder.
-fn source(explicit: Option<&Path>) -> Option<Source> {
+///
+/// `first_run` takes the place of the default location.
+fn source(explicit: Option<&Path>, first_run: Option<&Path>) -> Option<Source> {
     let home = std::env::home_dir().filter(|home| home.is_absolute())?;
-    let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    Some(Source {
-        path: config_path(explicit, &home, xdg.as_deref()),
-        home,
-    })
+    let path = match (explicit, first_run) {
+        (None, Some(path)) => path.to_owned(),
+        _ => {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME");
+            config_path(explicit, &home, xdg.as_deref())
+        }
+    };
+    Some(Source { path, home })
+}
+
+/// `outbox` alone. Without a config it asks for one, but only a person at a
+/// terminal, and not if `--config` named a file: a missing one there is more
+/// likely a typing mistake.
+fn open(source: &Source, explicit: bool, out: &mut dyn Write) -> u8 {
+    match source.load() {
+        Err(ConfigError::Missing(_))
+            if !explicit && io::stdin().is_terminal() && io::stdout().is_terminal() =>
+        {
+            ask_for_config(source, out)
+        }
+        Err(error) => {
+            complain(&config_problem(&error, source));
+            USAGE
+        }
+        Ok(_) => {
+            complain("The full screen view is not built yet. Try \"outbox status\".");
+            USAGE
+        }
+    }
+}
+
+/// The first run. Nothing listens for Ctrl+C yet, so it ends the program the
+/// normal way.
+fn ask_for_config(source: &Source, out: &mut dyn Write) -> u8 {
+    let cwd = std::env::current_dir().ok();
+    match setup(source, cwd.as_deref(), &mut io::stdin().lock(), out) {
+        Ok(true) => print(out, "Saved. Try \"outbox status\".\n", DONE),
+        Ok(false) => INCOMPLETE,
+        Err(error) => {
+            let path = short_path(&source.path, &source.home);
+            complain(&format!("outbox: cannot save {path}: {error}"));
+            INCOMPLETE
+        }
+    }
 }
 
 /// Print one line for people to stderr. Unlike `eprintln!`, a stderr that is
@@ -212,12 +270,8 @@ fn load(source: &Source) -> Result<Config, u8> {
 
 /// `outbox __names`. It runs while a person types, so every problem ends it
 /// quietly, it runs no git and it installs no signal handler.
-fn names(explicit: Option<&Path>, out: &mut dyn Write) -> u8 {
-    // A debug build never works out where the person's own config is.
-    if cfg!(debug_assertions) && explicit.is_none() {
-        return DONE;
-    }
-    let Some(config) = source(explicit).and_then(|source| source.load().ok()) else {
+fn names(source: Option<&Source>, out: &mut dyn Write) -> u8 {
+    let Some(config) = source.and_then(|source| source.load().ok()) else {
         return DONE;
     };
     let repos = discover(&config);

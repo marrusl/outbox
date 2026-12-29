@@ -146,7 +146,7 @@ fn walk(root: PathBuf, depth: u8, exclude: &[PathBuf]) -> Vec<PathBuf> {
 /// Whether `.git` is itself a folder. In a linked worktree or a submodule it is
 /// a file. A symlink does not count either: it leads to another repo's commits,
 /// which a rule on that repo would not protect here.
-fn is_repo(folder: &Path) -> bool {
+pub(crate) fn is_repo(folder: &Path) -> bool {
     fs::symlink_metadata(folder.join(GIT_FOLDER)).is_ok_and(|git| git.is_dir())
 }
 
