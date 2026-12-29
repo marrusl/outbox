@@ -450,7 +450,8 @@ impl App {
                     if status.fetch_failed.is_none() {
                         row.fetched_at = Some(self.now);
                     }
-                    self.replace(at, *status);
+                    let status = self.under_current_rules(at, *status);
+                    self.replace(at, status);
                 }
             }
             Msg::NotOpened(page) => {
@@ -582,6 +583,24 @@ impl App {
             .fetch_failed
             .clone_from(&self.rows[at].status.fetch_failed);
         self.replace(at, status);
+    }
+
+    /// What to show of a status whose read began before the newest pass or
+    /// refresh, which may have applied a changed config since.
+    ///
+    /// If so, only whether its fetch failed is taken over. Its push and pull
+    /// targets go by the old rules too, and with them a repo that is now
+    /// `push = false` could be pushed. The next pass reads what the fetch brought.
+    fn under_current_rules(&mut self, at: usize, late: RepoStatus) -> RepoStatus {
+        let current = &self.rows[at].status;
+        if late.repo == current.repo {
+            return late;
+        }
+        self.recheck_wanted = true;
+        RepoStatus {
+            fetch_failed: late.fetch_failed,
+            ..current.clone()
+        }
     }
 
     fn row_of(&self, status: &RepoStatus) -> Option<usize> {
@@ -1043,9 +1062,10 @@ impl App {
         if let Run::Going { current, .. } = &mut self.run {
             *current = None;
         }
-        let mut rows = self.rows.iter_mut();
-        let row = rows.find(|row| row.status.repo.path == report.repo.path);
-        if let Some(row) = row {
+        let mut rows = self.rows.iter();
+        let at = rows.position(|row| row.status.repo.path == report.repo.path);
+        if let Some(at) = at {
+            let row = &mut self.rows[at];
             row.activity = Some(Activity::Finished(report.outcome));
             row.selected = !report.outcome.is_done();
             // The fetch of these worked, even if the merge was refused.
@@ -1071,7 +1091,7 @@ impl App {
                     | Outcome::Unknown
                     | Outcome::NotStarted => row.status.fetch_failed.take(),
                 };
-                row.status = after;
+                self.rows[at].status = self.under_current_rules(at, after);
             }
         }
         if report.outcome == Outcome::PushFailed {
@@ -3062,6 +3082,86 @@ pub(super) mod tests {
         let mut a = watching(&[sample("a", 0, 0)]);
         pass(&mut a, 20, &[sample("a", 0, 0), local]);
         assert_eq!(a.status_line(), "Everything is pushed and up to date.");
+    }
+
+    #[test]
+    fn a_late_result_never_brings_an_older_rule_back() {
+        let old = sample("a", 2, 0);
+        let mut ruled = sample_blocked("a", 2, Block::PullOnly);
+        ruled.repo.label = Clean::new("one/a"); // another `a` was added as well
+        ruled.seen = Some(1);
+        // The opening fetch of `a` is slow. Meanwhile a pass applies the rule.
+        let opened = || {
+            let mut a = App::new();
+            a.update(Msg::Loaded(vec![old.clone()], Empty::default()));
+            pass(&mut a, 10, std::slice::from_ref(&ruled));
+            assert!(a.rows[0].fetching && !a.rows[0].status.repo.may_push);
+            a
+        };
+        let mut failed = old.clone();
+        failed.fetch_failed = Some(vec![]);
+        for (late, fetched_at) in [(&old, Some(Duration::from_secs(10))), (&failed, None)] {
+            let mut a = opened();
+            fetched(&mut a, late.clone());
+            let kept = RepoStatus {
+                fetch_failed: late.fetch_failed.clone(),
+                ..ruled.clone()
+            };
+            let row = &a.rows[0];
+            assert_eq!(
+                (&row.status, row.fetching, row.fetched_at),
+                (&kept, false, fetched_at)
+            );
+            // What the fetch brought is read at once, under the rule.
+            let seen = Seen::from([(ruled.repo.path.clone(), 1)]);
+            assert_eq!(tick(&mut a, 11), [Effect::Recheck(seen)]);
+        }
+        // `P` afterwards, and `P` that already waited for the fetch.
+        for waited in [false, true] {
+            let mut a = opened();
+            let effects = if waited {
+                assert_eq!(press(&mut a, "P"), []);
+                a.update(Msg::Fetched(Box::new(old.clone())))
+            } else {
+                fetched(&mut a, old.clone());
+                press(&mut a, "P")
+            };
+            assert!(
+                matches!(&effects[..], [Effect::Prepare { repos, .. }] if *repos == [ruled.repo.clone()]),
+                "{effects:?}"
+            );
+            planned(&mut a, &effects, std::slice::from_ref(&ruled));
+            assert!(!is_open(&a));
+            assert_eq!(
+                a.status_line(),
+                "Nothing to push. Skipping one/a: pull only."
+            );
+            assert_eq!(press(&mut a, "y"), []);
+        }
+        // Another name alone is a change as well.
+        let mut renamed = old.clone();
+        renamed.repo.label = Clean::new("one/a");
+        let mut a = App::new();
+        a.update(Msg::Loaded(vec![old.clone()], Empty::default()));
+        pass(&mut a, 10, &[renamed]);
+        fetched(&mut a, old);
+        assert_eq!(label(&a), "one/a");
+    }
+
+    #[test]
+    fn the_read_after_a_run_never_brings_an_older_rule_back() {
+        let mut ruled = sample_blocked("a", 1, Block::PullOnly);
+        ruled.to_pull = sample("a", 0, 1).to_pull;
+        let mut a = watching(std::slice::from_ref(&ruled));
+        assert_eq!(names(&press(&mut a, "p")), ["a"]);
+        finish(&mut a, "a", Outcome::FetchFailed, 1); // read with `may_push`
+        let kept = RepoStatus {
+            fetch_failed: Some(vec![]),
+            ..ruled
+        };
+        assert_eq!(a.rows[0].status, kept);
+        a.update(Msg::BatchDone);
+        assert!(matches!(tick(&mut a, 1)[..], [Effect::Recheck(_)]));
     }
 
     #[test]

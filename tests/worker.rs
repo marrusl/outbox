@@ -12,8 +12,9 @@ use outbox::config::Source;
 use outbox::fetch::Seen;
 use outbox::push::{PushPlan, Shown, push};
 use outbox::status::{RepoStatus, read, read_if_changed};
-use outbox::tui::app::{Effect, Msg};
+use outbox::tui::app::{App, Effect, Msg};
 use outbox::tui::worker::Worker;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use support::{World, behind, listing_git, repo_at, tripwire};
 
 /// How long an answer may take.
@@ -441,6 +442,48 @@ fn a_pass_follows_the_rules_and_folders_of_the_config() {
     std::fs::remove_file(w.path().join("config.toml")).unwrap();
     let (found, _, error) = whole_pass(&mut worker, &rx, Seen::new());
     assert!(found.is_empty() && error.unwrap().contains("no config"));
+}
+
+#[test]
+fn a_fetch_from_before_a_new_rule_leaves_nothing_to_push() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let tip = w.remote_tip("api", "main");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let next = || rx.recv_timeout(ANSWER_WAIT).unwrap();
+    let mut app = App::new();
+    worker.perform(Effect::Refresh);
+    app.update(next());
+    // This one arrives late, after a whole pass with the new rule.
+    let late = next();
+    assert!(matches!(&late, Msg::Fetched(status) if status.push.is_ok()));
+    let rule = "[[rule]]\npath = \"{w}/work/api\"\npush = false\n";
+    w.config(&format!("{CONFIG}{rule}"));
+    for effect in app.update(Msg::Tick(Duration::from_secs(60))) {
+        worker.perform(effect);
+    }
+    loop {
+        let msg = next();
+        let done = matches!(msg, Msg::PassDone { .. });
+        app.update(msg);
+        if done {
+            break;
+        }
+    }
+    app.update(late);
+    let key = |code| Msg::Key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE));
+    for effect in app.update(key('P')) {
+        worker.perform(effect);
+    }
+    app.update(next());
+    assert_eq!(
+        app.status_line(),
+        "Nothing to push. Skipping api: pull only."
+    );
+    assert_eq!(app.update(key('y')), []);
+    assert_eq!(w.remote_tip("api", "main"), tip);
 }
 
 #[test]
