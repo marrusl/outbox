@@ -11,7 +11,7 @@ use std::time::Duration;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::batch::{BatchEvent, Job, Outcome, Report};
-use crate::cli::{in_total, place, sort, total};
+use crate::cli::{in_total, place, sort, total, unfetched};
 use crate::discover::Repo;
 use crate::fetch::Seen;
 use crate::git::CommitId;
@@ -1172,7 +1172,7 @@ impl App {
     }
 
     /// Ask about a plan, unless its request was cancelled.
-    fn planned(&mut self, answered: u64, plan: PushPlan) {
+    fn planned(&mut self, answered: u64, mut plan: PushPlan) {
         if !self.is_prepared_by(answered) {
             return;
         }
@@ -1183,6 +1183,13 @@ impl App {
             self.say_nothing(Verb::Push, &plan.notes());
             return;
         }
+        // The plan is made from local reads, which know of no fetch. A push can
+        // then send more than it lists, and the question covers the table.
+        plan.warn(|path| {
+            let mut rows = self.rows.iter();
+            let row = rows.find(|row| row.status.repo.path == *path)?;
+            unfetched(&row.status)
+        });
         self.overlay = Overlay::Confirm {
             plan,
             scroll: 0,
@@ -2316,6 +2323,53 @@ pub(super) mod tests {
         late.unpushed = sample("late", 2, 0).unpushed;
         let mut a = confirming_with(&[late]);
         assert_eq!(names(&press(&mut a, "y")), ["late"]);
+    }
+
+    #[test]
+    fn the_question_names_the_repos_that_could_not_be_fetched() {
+        let failed = |mut status: RepoStatus, output: &[&str]| {
+            status.fetch_failed = Some(output.iter().map(|line| Clean::new(line)).collect());
+            status
+        };
+        let rows = [
+            failed(sample("a", 3, 0), &["", "fatal: no route", "more"]),
+            sample("b", 2, 0),
+            failed(sample("c", 1, 0), &[]),
+            // Neither of these is pushed.
+            failed(
+                sample_blocked("d", 1, Block::Diverged),
+                &["fatal: no route"],
+            ),
+            failed(sample("e", 0, 0), &["fatal: no route"]),
+        ];
+        let mut a = app(&rows);
+        let effects = press(&mut a, "a P");
+        // Reading again contacts no remote, so it knows of no failure.
+        let read = rows.map(|status| RepoStatus {
+            fetch_failed: None,
+            ..status
+        });
+        planned(&mut a, &effects, &read);
+        let Overlay::Confirm { plan, .. } = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(
+            plan.notes(),
+            [
+                "Could not fetch a, so this list may be out of date: fatal: no route",
+                "Could not fetch c, so this list may be out of date",
+                "Skipping d: diverged",
+            ]
+        );
+        // Good fetches since then are not held against the next push.
+        press(&mut a, "Esc r");
+        load(&mut a, &read);
+        let effects = press(&mut a, "P");
+        planned(&mut a, &effects, &read);
+        let Overlay::Confirm { plan, .. } = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(plan.notes(), ["Skipping d: diverged"]);
     }
 
     #[test]

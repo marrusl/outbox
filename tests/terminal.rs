@@ -611,6 +611,7 @@ fn a_rejected_push_says_which_key_shows_why() {
     let mut t = open(&w, &[]);
     t.wait_screen("fetch failed");
     t.send("P");
+    t.wait_screen("Could not fetch api, so this list may be out of date: ");
     t.wait_screen(ARMED);
     t.send("y");
     t.wait_screen("1 failed.");

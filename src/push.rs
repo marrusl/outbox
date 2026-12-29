@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice;
 
 use crate::batch::Outcome;
@@ -54,6 +54,8 @@ pub(crate) enum PlanLine {
 pub struct PushPlan {
     entries: Vec<PlanEntry>,
     skipped: Vec<(Clean, &'static str)>,
+    /// Why the list may leave out commits that a push would send.
+    warnings: Vec<String>,
 }
 
 impl PushPlan {
@@ -62,6 +64,7 @@ impl PushPlan {
         let mut plan = Self {
             entries: Vec::new(),
             skipped: Vec::new(),
+            warnings: Vec::new(),
         };
         for status in statuses {
             let commits = &status.unpushed;
@@ -91,6 +94,13 @@ impl PushPlan {
         plan
     }
 
+    /// Add what `warning` gives for the path of each repo to push. For what the
+    /// statuses in `new` did not know, such as an earlier fetch that failed.
+    pub(crate) fn warn(&mut self, warning: impl Fn(&Path) -> Option<String>) {
+        let paths = self.entries.iter().map(|entry| &entry.target.repo().path);
+        self.warnings.extend(paths.filter_map(|path| warning(path)));
+    }
+
     /// Whether there is nothing to push.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -112,9 +122,10 @@ impl PushPlan {
         )
     }
 
-    /// New commits, skipped repos and tags left out, one line each, in that order.
+    /// Warnings, new commits, skipped repos and tags left out, one line each, in
+    /// that order.
     pub fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
+        let mut notes = self.warnings.clone();
         let new = self.entries.iter().map(|entry| entry.new.len()).sum();
         if new > 0 {
             let commits = counted(new, "new commit");

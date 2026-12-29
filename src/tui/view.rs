@@ -1526,11 +1526,21 @@ mod tests {
         assert!(cut >= 2, "{seen:#?}");
         // More notes than fit at the top.
         let mut statuses = vec![sample("api", 3, 0)];
+        for n in 0..20 {
+            let away = sample(&format!("away{n}"), 1, 0);
+            statuses.push(fetch_failed(away, &["fatal: no route"]));
+        }
         statuses[0].unpushed[0].tags = (0..200).map(|n| Clean::new(&format!("v{n}"))).collect();
         for n in 0..30 {
             statuses.push(sample_blocked(&format!("web{n}"), 1, Block::NoUpstream));
         }
         let seen = whole(&statuses).join("\n");
+        for n in 0..20 {
+            assert!(
+                seen.contains(&format!("Could not fetch away{n}, ")),
+                "{seen}"
+            );
+        }
         for n in 0..30 {
             assert!(
                 seen.contains(&format!("Skipping web{n}: no upstream")),
@@ -1541,6 +1551,28 @@ mod tests {
             seen.contains("v199") && seen.contains("commit 2 of api"),
             "{seen}"
         );
+    }
+
+    #[test]
+    fn a_failed_fetch_is_in_sight_when_the_question_opens() {
+        let no_route = "fatal: unable to access 'https://github.com/example/api/': Could not \
+                        resolve host: github.com";
+        let api = fetch_failed(sample("api", 40, 0), &[no_route]);
+        let warning = format!("Could not fetch api, so this list may be out of date: {no_route}");
+        for (w, h) in [(120, 30), (100, 30), (80, 24)] {
+            let mut a = confirming_with(std::slice::from_ref(&api));
+            resize(&mut a, w, h);
+            let seen = text(&screen(&a, w, h));
+            // Wrapped, and with nothing left out.
+            let joined = seen.lines().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains(&warning), "{seen}");
+            // It takes its room from the list, which still scrolls to its end.
+            press(&mut a, "G");
+            let end = text(&screen(&a, w, h));
+            let joined = end.lines().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains(&warning), "{end}");
+            assert!(end.contains("commit 39 of api"), "{end}");
+        }
     }
 
     #[test]

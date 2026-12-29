@@ -499,12 +499,22 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
 /// What `push` says about a repo that could not be fetched or read. Each is
 /// named, because there is no table to show which ones it holds for.
 fn problem(status: &RepoStatus) -> Option<String> {
-    let (label, reason) = (&status.repo.label, reason(status)?);
-    Some(if unreadable(status) {
-        format!("Could not read {label}: {reason}")
-    } else {
-        format!("Could not fetch {label}, so this list may be out of date: {reason}")
-    })
+    if unreadable(status) {
+        let label = &status.repo.label;
+        return reason(status).map(|reason| format!("Could not read {label}: {reason}"));
+    }
+    unfetched(status)
+}
+
+/// What a push question says about a repo whose last fetch failed. None if it
+/// did not.
+pub(crate) fn unfetched(status: &RepoStatus) -> Option<String> {
+    let lines = status.fetch_failed.as_ref()?;
+    let reason = first_text(lines).map_or_else(String::new, |reason| format!(": {reason}"));
+    let label = &status.repo.label;
+    Some(format!(
+        "Could not fetch {label}, so this list may be out of date{reason}"
+    ))
 }
 
 /// The repos with these names, or all of them. Or the exit code, once the
@@ -667,7 +677,11 @@ fn reason(status: &RepoStatus) -> Option<&Clean> {
         Err(Block::ReadFailed(lines)) => lines,
         _ => status.fetch_failed.as_deref().unwrap_or_default(),
     };
-    // Git can begin with an empty line.
+    first_text(lines)
+}
+
+/// The first line that is not blank. Git can begin with an empty one.
+fn first_text(lines: &[Clean]) -> Option<&Clean> {
     lines.iter().find(|line| !line.as_str().trim().is_empty())
 }
 
