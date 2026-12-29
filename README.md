@@ -68,8 +68,10 @@ An existing config is never replaced. The setup contacts no remote.
 `--config <path>` works with any command and uses that file instead of the usual
 one.
 
-Names are the ones in the table, and case is ignored. A name always needs a
-verb: `outbox api` does nothing but tell you to say what to do, for example
+Use the names in the table. Case only matters if two names differ by nothing
+else, and a folder name alone works when just one repo has it. An unknown or
+ambiguous name stops the command before it contacts a remote. A name always needs
+a verb: `outbox api` does nothing but tell you to say what to do, for example
 `outbox push api`.
 
 ```
@@ -80,10 +82,16 @@ $ outbox status
   notes            1
 ```
 
-`push` counts commits waiting to go out, and `pull` counts commits waiting to
-come in, as of the last fetch. `State` says what blocks a repo, or what is worth
-knowing about it, such as uncommitted changes or a branch other than `main` or
-`master`. `summary` for the same repos prints `2 repos, 3 commits to push`.
+`push` counts the commits the upstream lacks, and `pull` counts the commits the
+upstream has that your branch lacks. If outbox has no upstream it can push to,
+`push` counts the commits on no remote branch git knows of. `State` says what
+blocks a repo, or what is worth knowing about it, such as uncommitted changes or
+a branch other than `main` or `master`.
+
+`summary` for the same repos prints `2 repos, 3 commits to push`. If it prints
+nothing, that does not prove everything is pushed: repos with `push = false` are
+left out, only checked-out branches are counted, and the counts are as of the
+last fetch.
 
 ```
 $ outbox push api website
@@ -101,9 +109,15 @@ website: pushed 1
 `push` needs a terminal and has no `--yes`. What git and its hooks print for a
 repo appears once that repo is done.
 
-Press Ctrl+C during a push or pull to stop after the current repo. Press it
-again to stop the current one too. A push stopped that way may or may not have
-arrived, and is reported as `unknown`.
+`pull` fetches and then fast-forwards without asking. Local edits that do not
+collide with the incoming commits stay as they are, and nothing is stashed. A
+pull that fails or is interrupted may already have moved the branch or changed
+files, so look at that repo before you try again.
+
+Before the first push or pull starts, including at the push question, one Ctrl+C
+stops everything. After that, the first Ctrl+C lets the current repo finish and
+starts no more, and the second stops the current one too. A push stopped that way
+may or may not have arrived, and is reported as `unknown`.
 
 ### Exit codes
 
@@ -142,17 +156,18 @@ push = false
 
 - `roots`: folders to search. A plain path uses the top-level `depth`, and
   `{ path, depth }` sets its own.
-- `depth`: how many folders below a root to search. The default is 3. With 1,
-  only the root and the folders directly in it are checked.
+- `depth`: how many folders below a root to search, from 0 to 255. The default
+  is 3. With 0, only the root itself is checked.
 - `repos`: single repos to add, such as one outside every root or inside another
   repo.
 - `exclude`: folders to skip while searching the roots, with everything below
   them. It does not remove a repo listed in `repos`.
-- `[[rule]]` with `push = false`: never push the repo at `path`, or any repo
-  below it. It can still be pulled.
+- `[[rule]]`: needs both `path` and `push`. With `push = false`, outbox never
+  pushes the repo at or around `path`, or any repo below it, though it can still
+  pull them. `push = true` does not override that.
 
-Paths start with `~/` or `/`. The search stops at each repo it finds, and skips
-hidden folders and symlinks. Linked worktrees and submodules are left out. A
+Every list is empty unless you set it. Paths start with `~/` or `/`. The search
+stops at each repo it finds, and skips hidden folders and symlinks. Linked worktrees and submodules are left out. A
 root or listed repo that is not there shows as `not found`. An unknown key or a
 bad value is an error that names the line.
 
@@ -162,9 +177,9 @@ bad value is an error that names the line.
 - Force push or rebase.
 - Push tags or submodules.
 - Create a branch on the remote. Publish a new branch yourself with
-  `git push -u`.
-- Merge or rebase on pull. Pulls only fast-forward, so a diverged repo is left
-  for you.
+  `git push -u origin main`, with your remote and branch names.
+- Create a merge commit or rebase on pull. Pulls only fast-forward, so a
+  diverged repo is left for you.
 - Fetch or push on a schedule.
 
 It runs your installed `git`, so your git hooks run as usual, including
@@ -176,6 +191,7 @@ somewhere other than its upstream.
 Install completion for commands and repo names:
 
 ```fish
+mkdir -p ~/.config/fish/completions ~/.config/fish/functions
 outbox completions fish > ~/.config/fish/completions/outbox.fish
 ```
 
@@ -204,7 +220,9 @@ then run `git fetch` in the repo once and sign in. For SSH, add a key that has a
 passphrase with `ssh-add`, and connect to a new host once by hand.
 
 A credential helper that opens a window can still do so. A fetch gives up after
-2 minutes. A push has no time limit, so press Ctrl+C twice to end a stuck one.
+2 minutes, and each git command that only reads a repo after 10 seconds. A push
+and the fast-forward of a pull have no time limit, so press Ctrl+C twice to end a
+stuck one.
 
 ## Known limits
 
