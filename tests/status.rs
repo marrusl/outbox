@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use outbox::discover::Repo;
-use outbox::git::Stop;
+use outbox::git::{Git, Stop};
 use outbox::remote::RemoteAddr;
 use outbox::status::{Block, RepoStatus, read, read_within};
 use outbox::text::Clean;
@@ -302,6 +302,31 @@ fn diverged_topic_and_pull_only() {
         ),
         (None, 1, "pull only", true)
     );
+}
+
+#[test]
+fn a_read_uses_the_first_git_on_the_path_as_it_is() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let bin = w.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = w.path().join("log");
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >>'{}'\nPATH='{path}' exec git \"$@\"\n",
+        log.display()
+    );
+    support::executable(&bin.join("git"), &script);
+    let mut env = w.env();
+    env.push(("PATH".into(), format!("{}:{path}", bin.display()).into()));
+    let s = read(&Git::with_env(env), &repo_at(&r));
+    assert_eq!(s.push_count(), Some(1));
+    let log = std::fs::read_to_string(log).unwrap();
+    for command in [" status ", " remote ", " for-each-ref ", " log "] {
+        assert!(log.contains(command), "{command} is not in {log}");
+    }
+    assert!(!log.contains("--exec-path"), "{log}");
 }
 
 #[test]

@@ -18,6 +18,13 @@ const OPENER: &str = if cfg!(target_os = "macos") {
     "xdg-open"
 };
 
+/// Apple's git, which only starts the real one and takes longer than it does.
+pub(crate) const GIT_LAUNCHER: Option<&str> = if cfg!(target_os = "macos") {
+    Some("/usr/bin/git")
+} else {
+    None
+};
+
 /// Where the config file is, under whichever folder holds it.
 const CONFIG_FILE: &str = "outbox/config.toml";
 

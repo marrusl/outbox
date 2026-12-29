@@ -377,7 +377,9 @@ pub fn read(git: &Git, repo: &Repo) -> RepoStatus {
 pub(crate) fn for_reading(git: &Git) -> Git {
     READ_SETTINGS
         .iter()
-        .fold(git.clone(), |git, (name, value)| git.setting(name, value))
+        .fold(git.skipping_launcher(), |git, (name, value)| {
+            git.setting(name, value)
+        })
 }
 
 /// `read` with another limit, for tests.

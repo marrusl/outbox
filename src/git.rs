@@ -1,21 +1,24 @@
 //! The one place that runs git: its environment, its session, its time limit,
 //! and how it is stopped.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Error, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+use crate::platform::GIT_LAUNCHER;
 
 /// How long a fetch may take.
 pub const FETCH_LIMIT: Duration = Duration::from_secs(120);
@@ -73,6 +76,17 @@ const SET_VARIABLES: [(&str, &str); 4] = [
 /// and `spawn` or the wait for output here would then last as long as that git.
 /// The two steps are in its `library/std/src/sys/pipe/unix.rs`.
 pub(crate) static STARTING: Mutex<()> = Mutex::new(());
+
+/// The program to run, found on the `PATH`.
+const GIT: &str = "git";
+/// The bits that let someone run a file.
+const EXECUTABLE: u32 = 0o111;
+
+/// The git that Apple's launcher starts, or None if it could not be found.
+/// Empty until it was looked for, which happens once.
+static REAL_GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// Held by the one thread that looks for it.
+static LOOKING: Mutex<()> = Mutex::new(());
 
 /// A full commit id: 40 or 64 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -219,6 +233,7 @@ impl GitOutput {
 pub struct Git {
     env: Vec<(OsString, OsString)>,
     stops: Vec<Stop>,
+    skips_launcher: bool,
 }
 
 impl Git {
@@ -226,7 +241,7 @@ impl Git {
     pub fn with_env(env: Vec<(OsString, OsString)>) -> Self {
         Self {
             env,
-            stops: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -242,6 +257,15 @@ impl Git {
     pub(crate) fn setting(&self, name: &str, value: &str) -> Git {
         let mut git = self.clone();
         git.env.push((name.into(), value.into()));
+        git
+    }
+
+    /// A copy that starts the real git itself where `git` is Apple's launcher.
+    /// Only for local reads: a hook that a fetch, merge or push runs may rely
+    /// on what the launcher sets.
+    pub(crate) fn skipping_launcher(&self) -> Git {
+        let mut git = self.clone();
+        git.skips_launcher = true;
         git
     }
 
@@ -268,7 +292,7 @@ impl Git {
             return Ok(GitOutput::never_started(End::Stopped));
         }
         let started = Instant::now();
-        let mut command = self.command(dir, args)?;
+        let mut command = self.command(&self.program(limit), dir, args)?;
         let mut child = {
             let _starting = match self.wait_to_start(started, limit) {
                 Ok(guard) => guard,
@@ -332,8 +356,51 @@ impl Git {
         }
     }
 
-    fn command(&self, dir: &Path, args: &[&str]) -> std::io::Result<Command> {
-        let mut command = Command::new("git");
+    /// What to run as git.
+    fn program(&self, limit: Option<Duration>) -> PathBuf {
+        if !self.skips_launcher {
+            return GIT.into();
+        }
+        let launcher = GIT_LAUNCHER.map(Path::new);
+        choose_program(self.first_on_path().as_deref(), launcher, || {
+            self.real_git(limit)
+        })
+    }
+
+    /// The `git` that would be run, going by the `PATH` it would be run with.
+    fn first_on_path(&self) -> Option<PathBuf> {
+        let own = self.env.iter().rev().find(|(name, _)| name == "PATH");
+        let path = own.map_or_else(|| std::env::var_os("PATH"), |(_, path)| Some(path.clone()))?;
+        std::env::split_paths(&path)
+            .map(|folder| folder.join(GIT))
+            .find(|file| is_executable(file))
+    }
+
+    /// The git behind the launcher. None if it was not found, or while another
+    /// thread looks for it: the launcher does the same work in the meantime,
+    /// and nobody waits where a stop would not be noticed.
+    fn real_git(&self, limit: Option<Duration>) -> Option<PathBuf> {
+        if let Some(found) = REAL_GIT.get() {
+            return found.clone();
+        }
+        let _looking = LOOKING.try_lock().ok()?;
+        // Another thread may have found it just before this one took its turn.
+        if let Some(found) = REAL_GIT.get() {
+            return found.clone();
+        }
+        // An empty value counts as none. Any other would be printed back.
+        let mut plain = self.setting("GIT_EXEC_PATH", "");
+        plain.skips_launcher = false;
+        let out = plain.run(Path::new("/"), &["--exec-path"], limit);
+        if matches!(&out, Ok(out) if out.end == End::Stopped) {
+            // This says nothing about the launcher, so a later read may look.
+            return None;
+        }
+        REAL_GIT.get_or_init(|| git_in_exec_path(out)).clone()
+    }
+
+    fn command(&self, program: &Path, dir: &Path, args: &[&str]) -> std::io::Result<Command> {
+        let mut command = Command::new(program);
         command
             .arg("-C")
             .arg(dir)
@@ -390,6 +457,29 @@ impl Git {
             pause.sleep();
         }
     }
+}
+
+/// The real git in place of the launcher, if `find` has it, and `git` otherwise.
+fn choose_program(
+    first: Option<&Path>,
+    launcher: Option<&Path>,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    let is_launcher = first.is_some() && first == launcher;
+    is_launcher.then(find).flatten().unwrap_or(GIT.into())
+}
+
+/// The git in the folder that `git --exec-path` printed, if there is one.
+fn git_in_exec_path(out: std::io::Result<GitOutput>) -> Option<PathBuf> {
+    let out = out.ok().filter(GitOutput::ok)?;
+    let folder = Path::new(OsStr::from_bytes(out.stdout.strip_suffix(b"\n")?));
+    let git = folder.join(GIT);
+    (git.is_absolute() && is_executable(&git)).then_some(git)
+}
+
+fn is_executable(file: &Path) -> bool {
+    file.metadata()
+        .is_ok_and(|data| data.is_file() && data.permissions().mode() & EXECUTABLE != 0)
 }
 
 /// The waits between looks at something: `FIRST_POLL`, then twice as long each
@@ -554,6 +644,50 @@ mod tests {
         }
         drop(starting);
         assert!(!dir.path().join("made").exists());
+    }
+
+    #[test]
+    fn only_the_launcher_is_replaced() {
+        let launcher = Path::new("/usr/bin/git");
+        let real = || Some(PathBuf::from("/tools/git"));
+        let unasked = || panic!("looked for the real git");
+        let plain = Path::new("git");
+        let other = Some(Path::new("/opt/bin/git"));
+        assert_eq!(choose_program(other, Some(launcher), unasked), plain);
+        assert_eq!(choose_program(None, Some(launcher), unasked), plain);
+        assert_eq!(choose_program(Some(launcher), None, unasked), plain);
+        assert_eq!(choose_program(None, None, unasked), plain);
+        let found = choose_program(Some(launcher), Some(launcher), real);
+        assert_eq!(found, Path::new("/tools/git"));
+        let not_found = choose_program(Some(launcher), Some(launcher), || None);
+        assert_eq!(not_found, plain);
+    }
+
+    #[test]
+    fn the_real_git_has_to_be_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let printed = |end, stdout: &str| {
+            let mut out = GitOutput::never_started(end);
+            out.stdout = stdout.into();
+            git_in_exec_path(Ok(out))
+        };
+        let good = format!("{folder}\n");
+        assert_eq!(printed(End::Exited(0), &good), None, "no git there");
+        let git = dir.path().join("git");
+        std::fs::write(&git, "").unwrap();
+        assert_eq!(printed(End::Exited(0), &good), None, "not executable");
+        std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(printed(End::Exited(0), &good), Some(git));
+        for (end, stdout) in [
+            (End::Exited(1), good.as_str()),
+            (End::TimedOut, &good),
+            (End::Exited(0), ""),
+            (End::Exited(0), "\n"),
+        ] {
+            assert_eq!(printed(end, stdout), None, "{end:?} {stdout:?}");
+        }
+        assert_eq!(git_in_exec_path(Err(ErrorKind::NotFound.into())), None);
     }
 
     #[test]
