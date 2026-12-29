@@ -565,17 +565,18 @@ fn an_enter_typed_before_the_save_question_saves_nothing() {
         t.wait_for(question);
         thread::sleep(SETTLE);
         // The terminal showed both Enters before the program printed anything,
-        // so the second one was there before the question.
+        // so the second one was there before the question. Outside line mode
+        // Linux shows an Enter as `^J`.
         let raw = t.raw();
-        assert!(
-            raw.contains("Folders: ~/work\r\n\r\n\r\nFound 1 repo:"),
-            "{mode}: {raw}"
-        );
+        let enter = ["\r\n", "^J"]
+            .into_iter()
+            .find(|enter| raw.contains(&format!("Folders: ~/work{enter}{enter}\r\nFound 1 repo:")));
+        let enter = enter.unwrap_or_else(|| panic!("{mode}: {raw}"));
         assert!(raw.ends_with(question), "{mode}: {raw}");
         assert!(!w.path().join(".config").exists(), "{mode}");
         t.send("\n");
         assert_eq!(t.exit_code(), 0, "{mode}");
-        let saved = format!("{question}\r\nSaved. ");
+        let saved = format!("{question}{enter}Saved. ");
         assert!(t.raw().contains(&saved), "{mode}: {}", t.raw());
         assert!(config.exists(), "{mode}");
     }
