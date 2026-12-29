@@ -281,28 +281,26 @@ fn a_stuck_repo_does_not_hold_up_the_others() {
     w.repo("notes");
     w.repo("website");
     w.config(CONFIG);
-    let (mut worker, rx) = worker(&w);
-    worker.read_limit = Duration::from_secs(2);
-    worker.perform(Effect::Recheck(Seen::new()));
+    // A limit that no slow machine reaches, so the stuck one is still stuck.
+    let (mut patient, rx) = worker(&w);
+    patient.read_limit = Duration::from_secs(60);
+    patient.perform(Effect::Recheck(Seen::new()));
     let next = || rx.recv_timeout(ANSWER_WAIT).unwrap();
-    let Msg::Found(repos, _) = next() else {
-        panic!()
-    };
-    assert_eq!(repos.len(), 3);
-    let mut read: Vec<_> = (0..2)
-        .map(|_| match next() {
-            Msg::Reread(s) => s.repo.label.to_string(),
-            _ => panic!(),
-        })
-        .collect();
+    assert!(matches!(next(), Msg::Found(repos, _) if repos.len() == 3));
+    let mut read = [(); 2].map(|()| match next() {
+        Msg::Reread(status) => status.repo.label.to_string(),
+        _ => panic!("the pass goes on"),
+    });
     read.sort();
     assert_eq!(read, ["notes", "website"]);
-    let Msg::Reread(s) = next() else { panic!() };
-    assert_eq!(
-        (s.repo.label.as_str(), s.state().as_str()),
-        ("api", "read failed")
-    );
-    assert!(matches!(next(), Msg::PassDone { config_error: None }));
+    drop(patient);
+    // At its limit it is given up, and the pass ends.
+    let (mut worker, rx) = worker(&w);
+    worker.read_limit = Duration::from_secs(1);
+    let (_, read, error) = whole_pass(&mut worker, &rx, Seen::new());
+    let stuck = read.iter().find(|s| s.repo.label.as_str() == "api");
+    assert_eq!(stuck.unwrap().state().as_str(), "read failed");
+    assert_eq!((read.len(), error), (3, None));
 }
 
 #[test]
