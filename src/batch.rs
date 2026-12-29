@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::discover::Repo;
 use crate::git::{Git, Stop, StopLevel};
+use crate::pull::pull;
 use crate::push::{ConfirmedPush, push};
 use crate::status::{self, PullTarget, RepoStatus};
 use crate::text::Clean;
@@ -30,7 +31,9 @@ pub enum Outcome {
     UpToDate,
     /// The pull's own fetch failed.
     FetchFailed,
-    /// The fetch worked, and nothing was merged.
+    /// The repo could not be pulled, or git did not end the merge with success.
+    /// A merge that was ended partway may have changed files, and one that was
+    /// ended in its hook has already moved the branch.
     PullFailed,
     /// Stopped before anything was sent or fetched.
     NotStarted,
@@ -123,8 +126,7 @@ pub fn run_batch(git: &Git, jobs: Vec<Job>, stop: &Stop, on_event: &mut dyn FnMu
         on_event(BatchEvent::Started(repo.path.clone()));
         let (outcome, output) = match &job {
             Job::Push(confirmed) => push(&stoppable, confirmed),
-            // Nothing here can pull yet, so say that nothing was done.
-            Job::Pull(_) => (Outcome::NotStarted, Vec::new()),
+            Job::Pull(target) => pull(&stoppable, target),
         };
         // Not with `stoppable`, so that a stopped push still gets a fresh row.
         let after = Some(status::read(git, &repo));

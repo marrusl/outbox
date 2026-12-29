@@ -13,6 +13,7 @@ pub mod discover;
 pub mod fetch;
 pub mod git;
 pub mod platform;
+pub mod pull;
 pub mod push;
 pub mod remote;
 pub mod status;
