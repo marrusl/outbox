@@ -193,7 +193,8 @@ mod tests {
             .filter(|(parsed, address)| {
                 *parsed != RemoteAddr::Other(address.clone())
                     || parsed.page(None).is_some()
-                    || parsed.label().as_str().contains(['@', '%'])
+                    || parsed.label().as_str()
+                        != address.replace("example.com%2F@github.com", "***")
             })
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");

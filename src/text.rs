@@ -56,9 +56,11 @@ fn changes_direction(c: char) -> bool {
 /// The line without the logins in its addresses: after `://`, everything up to
 /// the last `@` that comes before the next `/` or space.
 ///
-/// A `?` or `#` before that `@` is either part of a password or the start of a
-/// query that holds an `@`. The two cannot be told apart, so everything up to
-/// the `/` or space becomes `***`, which shows no password and no wrong host.
+/// Some text before that `@` means the host after it cannot be trusted. A `?`
+/// or `#` is either part of a password or the start of a query that holds an
+/// `@`, and the two cannot be told apart. Git decodes `%` before it splits an
+/// address, so it may connect to another host. Then everything up to the `/` or
+/// space becomes `***`, which shows no password and no wrong host.
 fn without_logins(line: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     let mut rest = line;
@@ -68,7 +70,7 @@ fn without_logins(line: &str) -> String {
         let host_end = after.find(['/', ' ']).unwrap_or(after.len());
         // The last one, because a password may hold an `@` of its own.
         rest = match after[..host_end].rfind('@') {
-            Some(login_end) if after[..login_end].contains(['?', '#']) => {
+            Some(login_end) if after[..login_end].contains(['?', '#', '%']) => {
                 kept.push_str(HIDDEN);
                 &after[host_end..]
             }
@@ -208,6 +210,12 @@ mod tests {
             // A query or a fragment with an `@`, which reads the same way.
             ("https://host?mail=a@b", "https://***"),
             ("https://host#a@b", "https://***"),
+            // Git decodes `%` first, so the host after the `@` may not be its host.
+            (
+                "ssh://example.com%2F@github.com/example/api",
+                "ssh://***/example/api",
+            ),
+            ("https://me:p%40ss@host/x", "https://***/x"),
             // No `@`, so no login.
             ("https://host?page=2", "https://host?page=2"),
             ("https://host#top", "https://host#top"),
