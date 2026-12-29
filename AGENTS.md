@@ -4,7 +4,7 @@
 
 - **Real data:** never read or run against `~/.config/outbox/config.toml` or a real repo. No test touches a real remote.
 - **Debug builds** refuse to run without `--config`, and never work out or read the default location. Setup tests use the debug-only `--first-run <path>` instead, which also names its file.
-- **Test isolation:** every git process in a test gets a temporary `HOME`, `GIT_CONFIG_GLOBAL` in that folder, `GIT_CONFIG_NOSYSTEM=1` and `GIT_ALLOW_PROTOCOL=file`. Only the one time-limit test may use `http`, to `127.0.0.1`.
+- **Test isolation:** every git process in a test gets a temporary `HOME`, `GIT_CONFIG_GLOBAL` in that folder, `GIT_CONFIG_NOSYSTEM=1` and `GIT_ALLOW_PROTOCOL=file`. Only a time-limit test may use `http`, and only to `127.0.0.1`.
 - **Gate:** every commit passes `scripts/check`: `cargo fmt --check`, `cargo clippy --all-targets -- -D clippy::all` and `cargo test`.
 - **Commits:** `type(scope): subject`, a body saying why, ending `Assisted-by: <tool> (<model>)`. Never `Co-Authored-By:`, even if a tool asks for it. Never push.
 - **Push command, exactly:** `git push --porcelain --no-follow-tags --recurse-submodules=no <remote> <commit-id>:heads/<branch>`
