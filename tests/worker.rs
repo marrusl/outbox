@@ -85,6 +85,7 @@ fn wait_for_file(path: &Path) {
 #[test]
 fn a_plan_is_read_anew_and_always_answered() {
     let w = World::new();
+    w.config(CONFIG);
     let (api, gone) = (w.repo("api"), w.repo("website"));
     w.commit(&api, "two");
     let repos = vec![repo_at(&api), repo_at(&gone)];
@@ -444,46 +445,169 @@ fn a_pass_follows_the_rules_and_folders_of_the_config() {
     assert!(found.is_empty() && error.unwrap().contains("no config"));
 }
 
-#[test]
-fn a_fetch_from_before_a_new_rule_leaves_nothing_to_push() {
-    let w = World::new();
-    let r = w.repo("api");
-    w.commit(&r, "two");
-    let tip = w.remote_tip("api", "main");
-    w.config(CONFIG);
-    let (mut worker, rx) = worker(&w);
+/// `CONFIG` with a rule that `api` is never pushed.
+fn ruled() -> String {
+    format!("{CONFIG}[[rule]]\npath = \"{{w}}/work/api\"\npush = false\n")
+}
+
+/// Send this to the view, and start on what it asks for.
+fn tell(app: &mut App, worker: &mut Worker, msg: Msg) {
+    for effect in app.update(msg) {
+        worker.perform(effect);
+    }
+}
+
+fn key(code: char) -> Msg {
+    Msg::Key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE))
+}
+
+/// A view that has just listed its repos, and the results of their fetches,
+/// which it does not have yet. `late` comes first.
+fn opened(worker: &mut Worker, rx: &Receiver<Msg>, late: &str) -> (App, Vec<Msg>) {
     let next = || rx.recv_timeout(ANSWER_WAIT).unwrap();
     let mut app = App::new();
     worker.perform(Effect::Refresh);
     app.update(next());
-    // This one arrives late, after a whole pass with the new rule.
-    let late = next();
-    assert!(matches!(&late, Msg::Fetched(status) if status.push.is_ok()));
-    let rule = "[[rule]]\npath = \"{w}/work/api\"\npush = false\n";
-    w.config(&format!("{CONFIG}{rule}"));
-    for effect in app.update(Msg::Tick(Duration::from_secs(60))) {
-        worker.perform(effect);
-    }
+    let mut fetched: Vec<_> = app.rows.iter().map(|_| next()).collect();
+    fetched.sort_by_key(
+        |msg| !matches!(msg, Msg::Fetched(status) if status.repo.label.as_str() == late),
+    );
+    (app, fetched)
+}
+
+/// Press `P` and give the view the answer to what it asks for.
+fn press_push(app: &mut App, worker: &mut Worker, rx: &Receiver<Msg>) {
+    tell(app, worker, key('P'));
+    let answer = rx.recv_timeout(ANSWER_WAIT).unwrap();
+    assert!(matches!(
+        answer,
+        Msg::Planned { .. } | Msg::PlanFailed { .. }
+    ));
+    tell(app, worker, answer);
+}
+
+const PULL_ONLY: &str = "Nothing to push. Skipping api: pull only.";
+
+#[test]
+fn a_fetch_from_before_a_new_rule_leaves_nothing_to_push() {
+    let w = World::new();
+    w.commit(&w.repo("api"), "two");
+    let tip = w.remote_tip("api", "main");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let (mut app, mut fetched) = opened(&mut worker, &rx, "api");
+    // It arrives after a whole pass with the new rule.
+    w.config(&ruled());
+    tell(&mut app, &mut worker, Msg::Tick(Duration::from_secs(60)));
     loop {
-        let msg = next();
+        let msg = rx.recv_timeout(ANSWER_WAIT).unwrap();
         let done = matches!(msg, Msg::PassDone { .. });
         app.update(msg);
         if done {
             break;
         }
     }
-    app.update(late);
-    let key = |code| Msg::Key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE));
-    for effect in app.update(key('P')) {
-        worker.perform(effect);
-    }
-    app.update(next());
-    assert_eq!(
-        app.status_line(),
-        "Nothing to push. Skipping api: pull only."
-    );
+    app.update(fetched.remove(0));
+    assert!(!app.rows[0].status.repo.may_push);
+    press_push(&mut app, &mut worker, &rx);
+    assert_eq!(app.status_line(), PULL_ONLY);
     assert_eq!(app.update(key('y')), []);
     assert_eq!(w.remote_tip("api", "main"), tip);
+}
+
+#[test]
+fn a_rule_that_a_discarded_pass_found_counts_for_a_push() {
+    let w = World::new();
+    w.commit(&w.repo("api"), "two");
+    w.repo("website");
+    let tip = w.remote_tip("api", "main");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let (mut app, mut fetched) = opened(&mut worker, &rx, "website");
+    app.update(fetched.remove(1));
+    w.config(&ruled());
+    tell(&mut app, &mut worker, Msg::Tick(Duration::from_secs(60)));
+    let found = rx.recv_timeout(ANSWER_WAIT).unwrap();
+    assert!(matches!(&found, Msg::Found(repos, _) if !repos[0].may_push));
+    app.update(found);
+    // The other repo's fetch ends before the pass has read `api`.
+    app.update(fetched.remove(0));
+    loop {
+        let msg = rx.recv_timeout(ANSWER_WAIT).unwrap();
+        let done = matches!(msg, Msg::PassDone { .. });
+        app.update(msg);
+        if done {
+            break;
+        }
+    }
+    let api = app.current().unwrap();
+    assert!(api.status.repo.label.as_str() == "api" && api.status.repo.may_push);
+    press_push(&mut app, &mut worker, &rx);
+    assert_eq!(app.status_line(), PULL_ONLY);
+    assert_eq!(app.update(key('y')), []);
+    assert_eq!(w.remote_tip("api", "main"), tip);
+}
+
+#[test]
+fn a_rule_added_just_before_a_push_counts() {
+    let w = World::new();
+    w.commit(&w.repo("api"), "two");
+    let tip = w.remote_tip("api", "main");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let (mut app, fetched) = opened(&mut worker, &rx, "api");
+    fetched.into_iter().for_each(|msg| drop(app.update(msg)));
+    w.config(&ruled());
+    press_push(&mut app, &mut worker, &rx);
+    assert_eq!(app.status_line(), PULL_ONLY);
+    assert_eq!(app.update(key('y')), []);
+    assert_eq!(w.remote_tip("api", "main"), tip);
+}
+
+#[test]
+fn a_rule_removed_just_before_a_push_no_longer_counts() {
+    let w = World::new();
+    let tip = w.commit(&w.repo("api"), "two");
+    w.config(&ruled());
+    let (mut worker, rx) = worker(&w);
+    let (mut app, fetched) = opened(&mut worker, &rx, "api");
+    fetched.into_iter().for_each(|msg| drop(app.update(msg)));
+    assert_eq!(app.rows[0].status.state().as_str(), "pull only");
+    w.config(CONFIG);
+    press_push(&mut app, &mut worker, &rx);
+    app.arm();
+    // The last check before the push has to go by the new rules as well.
+    tell(&mut app, &mut worker, key('y'));
+    let reports = reports(&rx);
+    assert_eq!(outcomes(&reports), [Outcome::Pushed(1)]);
+    assert_eq!(w.remote_tip("api", "main"), tip.as_str());
+}
+
+#[test]
+fn with_a_broken_config_nothing_is_pushed() {
+    let w = World::new();
+    w.commit(&w.repo("api"), "two");
+    let tip = w.remote_tip("api", "main");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let (mut app, fetched) = opened(&mut worker, &rx, "api");
+    fetched.into_iter().for_each(|msg| drop(app.update(msg)));
+    w.config("rots = []");
+    press_push(&mut app, &mut worker, &rx);
+    let line = app.status_line();
+    assert!(line.contains("line 1") && line.contains("rots"), "{line}");
+    assert_eq!(app.rows.len(), 1);
+    app.arm();
+    assert_eq!(app.update(key('y')), []);
+    assert_eq!(w.remote_tip("api", "main"), tip);
+    // It stays until the config can be read, and then a push works again.
+    assert_eq!(app.status_line(), line);
+    w.config(CONFIG);
+    press_push(&mut app, &mut worker, &rx);
+    app.arm();
+    assert!(matches!(app.update(key('y'))[..], [Effect::Run(_)]));
+    app.update(Msg::BatchDone);
+    assert!(!app.status_line().contains("line 1"));
 }
 
 #[test]

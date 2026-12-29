@@ -61,16 +61,8 @@ pub fn discover(config: &Config) -> Vec<Repo> {
         };
         found.insert(path, missing);
     }
-    let mut protected = Vec::new();
-    for rule in &config.rules {
-        match Folder::new(&rule.path) {
-            Ok(folder) if !rule.push => protected.push(folder),
-            Ok(_) => {}
-            Err(_) => {
-                found.insert(rule.path.clone(), true);
-            }
-        }
-    }
+    let (protected, not_there) = rule_folders(config);
+    found.extend(not_there.into_iter().map(|path| (path, true)));
     // A rule that protects nothing may be meant for a repo that can still be pushed.
     let idle: Vec<_> = protected
         .iter()
@@ -91,7 +83,7 @@ pub fn discover(config: &Config) -> Vec<Repo> {
         .zip(missing)
         .zip(labels)
         .map(|((path, missing), label)| Repo {
-            may_push: !missing && !protected.iter().any(|folder| folder.covers(&path)),
+            may_push: allows_push(&protected, &path, missing),
             path,
             label,
             missing,
@@ -99,6 +91,33 @@ pub fn discover(config: &Config) -> Vec<Repo> {
         .collect();
     repos.sort_by_cached_key(|repo| repo.label.as_str().to_lowercase());
     repos
+}
+
+/// Set `may_push` of repos found earlier to what this config says. Searches no
+/// folders and runs no git, so labels and missing entries stay as they are.
+pub fn apply_push_rules(config: &Config, repos: &mut [Repo]) {
+    let (protected, _) = rule_folders(config);
+    for repo in repos {
+        repo.may_push = allows_push(&protected, &repo.path, repo.missing);
+    }
+}
+
+/// The folders that `push = false` rules name, and the path of every rule, of
+/// either kind, that is not there.
+fn rule_folders(config: &Config) -> (Vec<Folder>, Vec<PathBuf>) {
+    let (mut protected, mut not_there) = (Vec::new(), Vec::new());
+    for rule in &config.rules {
+        match Folder::new(&rule.path) {
+            Ok(folder) if !rule.push => protected.push(folder),
+            Ok(_) => {}
+            Err(_) => not_there.push(rule.path.clone()),
+        }
+    }
+    (protected, not_there)
+}
+
+fn allows_push(protected: &[Folder], path: &Path, missing: bool) -> bool {
+    !missing && !protected.iter().any(|folder| folder.covers(path))
 }
 
 /// A root with symlinks resolved, or the path to show as missing. A root that
@@ -424,6 +443,27 @@ mod tests {
                 ("typo".into(), false, true)
             ]
         );
+    }
+
+    #[test]
+    fn rules_can_be_applied_again_without_a_search() {
+        let t = tree(&["w/up/a/.git", "w/b/.git"]);
+        let with = |rules| Config {
+            roots: vec![root(t.join("w"), 3)],
+            repos: vec![t.join("gone")],
+            rules,
+            ..Config::default()
+        };
+        let (free, ruled) = (with(vec![]), with(vec![no_push(t.join("w/up"))]));
+        for (before, now) in [(&free, &ruled), (&ruled, &free)] {
+            let mut repos = discover(before);
+            apply_push_rules(now, &mut repos);
+            assert_eq!(repos, discover(now));
+        }
+        // Only the permission changes, whatever else the config says now.
+        let mut repos = discover(&free);
+        apply_push_rules(&Config::default(), &mut repos);
+        assert_eq!(repos, discover(&free));
     }
 
     #[test]

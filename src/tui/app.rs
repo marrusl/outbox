@@ -162,12 +162,19 @@ pub enum Msg {
     Fetched(Box<RepoStatus>),
     /// The page could not be opened.
     NotOpened(PageUrl),
-    /// The answer to `Effect::Prepare`.
+    /// The answer to `Effect::Prepare`, unless `PlanFailed` is.
     Planned {
         /// The ticket of that request.
         ticket: u64,
         /// What there is to push.
         plan: PushPlan,
+    },
+    /// The config could not be read on `Effect::Prepare`.
+    PlanFailed {
+        /// The ticket of that request.
+        ticket: u64,
+        /// What is wrong with the config.
+        why: Clean,
     },
     /// A run got further.
     Batch(BatchEvent),
@@ -196,7 +203,8 @@ pub enum Effect {
     /// Find the repos and read those that changed, from local data only.
     /// `Msg::PassDone` ends it.
     Recheck(Seen),
-    /// Read these repos again and plan their push. `Msg::Planned` answers.
+    /// Read these repos again and plan their push, by the push rules that the
+    /// config holds by then. `Msg::Planned` or `Msg::PlanFailed` answers.
     Prepare {
         /// To be sent back with the answer.
         ticket: u64,
@@ -456,6 +464,12 @@ impl App {
                 self.notice = Some(format!("No browser here. Open {}", page.as_str()));
             }
             Msg::Planned { ticket, plan } => self.planned(ticket, plan),
+            Msg::PlanFailed { ticket, why } => {
+                if self.is_prepared_by(ticket) {
+                    self.overlay = Overlay::None;
+                    self.load_error = Some(why);
+                }
+            }
             Msg::Batch(BatchEvent::Started(path)) => self.started(&path),
             Msg::Batch(BatchEvent::Finished(report)) => self.finished(report),
             Msg::BatchDone => self.batch_done(),
@@ -585,6 +599,9 @@ impl App {
     /// If so, only whether its fetch failed is taken over. Its push and pull
     /// targets go by the old rules too, and with them a repo that is now
     /// `push = false` could be pushed. The next pass reads what the fetch brought.
+    ///
+    /// After a push, the row can be the older one, because a push goes by what the
+    /// config says when it is prepared. The next pass then updates the row.
     fn under_current_rules(&mut self, at: usize, late: RepoStatus) -> RepoStatus {
         let current = &self.rows[at].status;
         if late.repo == current.repo {
@@ -1022,11 +1039,19 @@ impl App {
         Effect::Run(jobs)
     }
 
+    /// Whether this answers the push being prepared, and not one that was
+    /// cancelled.
+    fn is_prepared_by(&self, answered: u64) -> bool {
+        matches!(self.overlay, Overlay::Preparing { ticket, .. } if ticket == answered)
+    }
+
     /// Ask about a plan, unless its request was cancelled.
     fn planned(&mut self, answered: u64, plan: PushPlan) {
-        if !matches!(self.overlay, Overlay::Preparing { ticket, .. } if ticket == answered) {
+        if !self.is_prepared_by(answered) {
             return;
         }
+        // The config has been read since.
+        self.load_error = None;
         if plan.is_empty() {
             self.overlay = Overlay::None;
             self.say_nothing(Verb::Push, &plan.notes());
@@ -2050,12 +2075,22 @@ pub(super) mod tests {
                 let plan = PushPlan::new(&[sample("a", 2, 0)], None);
                 Msg::Planned { ticket, plan }
             };
+            let late_error = |ticket| Msg::PlanFailed {
+                ticket,
+                why: Clean::new("bad config"),
+            };
             a.update(late(*ticket));
+            a.update(late_error(*ticket));
             assert!(!is_open(&a)); // a late answer is dropped
+            assert_ne!(a.status_line(), "bad config");
             // Also when the next push is being prepared.
             assert_eq!(press(&mut a, "P").len(), 1);
             a.update(late(*ticket));
+            a.update(late_error(*ticket));
             assert!(matches!(a.overlay, Overlay::Preparing { .. }));
+            a.update(late_error(*ticket + 1));
+            assert!(!is_open(&a) && !a.running());
+            assert_eq!(a.status_line(), "bad config");
         }
     }
 

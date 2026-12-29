@@ -8,11 +8,11 @@ use std::{io, thread};
 use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::cli::short_path;
 use crate::config::{Config, Source};
-use crate::discover::{Repo, discover};
+use crate::discover::{Repo, apply_push_rules, discover};
 use crate::fetch::{Seen, fetch_all, read_all, read_each};
 use crate::git::{Git, Stop};
 use crate::platform::open_page;
-use crate::push::PushPlan;
+use crate::push::{PushPlan, Shown};
 use crate::status::{Block, READ_LIMIT, RepoStatus};
 use crate::text::Clean;
 use crate::tui::app::{Effect, Msg};
@@ -76,10 +76,14 @@ impl Worker {
                 repos,
                 shown,
             } => {
-                let (git, asked) = (self.git.clone(), repos.clone());
+                let (git, source) = (self.git.clone(), self.source.clone());
+                let asked = repos.clone();
                 let started = start(move || {
-                    let plan = PushPlan::new(&read_all(&git, &repos), Some(&shown));
-                    send(&tx, Msg::Planned { ticket, plan });
+                    let msg = match prepare(&git, &source, repos, &shown) {
+                        Ok(plan) => Msg::Planned { ticket, plan },
+                        Err(why) => Msg::PlanFailed { ticket, why },
+                    };
+                    send(&tx, msg);
                 });
                 if let Err(error) = started {
                     let plan = unread_plan(&asked, &error);
@@ -164,6 +168,22 @@ fn recheck(git: &Git, source: &Source, seen: &Seen, limit: Duration, tx: &Sender
         send(tx, Msg::Reread(Box::new(status)));
     });
     send(tx, Msg::PassDone { config_error: None });
+}
+
+/// Read these repos from local data and plan their push, by the push rules that
+/// the config holds now. Those the repos came with may be from long ago.
+///
+/// The error says why the config cannot be read. Nothing may be pushed then.
+fn prepare(
+    git: &Git,
+    source: &Source,
+    mut repos: Vec<Repo>,
+    shown: &Shown,
+) -> Result<PushPlan, Clean> {
+    let config = source.load();
+    let config = config.map_err(|error| Clean::new(&error.to_string()))?;
+    apply_push_rules(&config, &mut repos);
+    Ok(PushPlan::new(&read_all(git, &repos), Some(shown)))
 }
 
 /// What `recheck` sends, when it could not be started.
