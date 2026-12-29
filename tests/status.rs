@@ -666,3 +666,72 @@ fn debug_text_holds_no_login() {
         }
     }
 }
+
+#[test]
+fn a_push_address_written_another_way_is_trusted_only_on_github() {
+    // fetch address, push address, whether a push is allowed
+    let cases = [
+        // From the home folder on that host, or from its root.
+        (
+            "me@host.invalid:example/api",
+            "me@host.invalid:/example/api",
+            false,
+        ),
+        (
+            "https://host.invalid/example/api",
+            "git@host.invalid:example/api",
+            false,
+        ),
+        (
+            "me@host.invalid:example/api",
+            "you@host.invalid:example/api",
+            false,
+        ),
+        (
+            "https://host.invalid/example/api",
+            "https://host.invalid/example/api.git",
+            false,
+        ),
+        (
+            "me@host.invalid:example/api",
+            "me@host.invalid:example/api",
+            true,
+        ),
+        (
+            "https://github.com/example/api.git",
+            "git@github.com:example/api",
+            true,
+        ),
+        (
+            "https://github.com/example/api",
+            "git@github.com:other/api",
+            false,
+        ),
+        (
+            "https://github.com/example/api",
+            "git@github.com:example/website",
+            false,
+        ),
+        // Another port may be another server.
+        (
+            "ssh://git@github.com/example/api",
+            "ssh://git@github.com:2222/example/api",
+            false,
+        ),
+    ];
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    for (fetch, push, allowed) in cases {
+        w.sh(&r, &["config", "remote.origin.url", fetch]);
+        w.sh(&r, &["config", "remote.origin.pushurl", push]);
+        let s = see(&w, &r);
+        let state = if allowed { "" } else { "push elsewhere" };
+        assert_eq!(
+            (s.state().as_str(), s.push.is_ok()),
+            (state, allowed),
+            "{fetch} {push}"
+        );
+        assert!(s.pull.is_ok(), "{fetch} {push}");
+    }
+}

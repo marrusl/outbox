@@ -439,14 +439,16 @@ impl Reader<'_> {
 
         let remote = tracking.as_ref().map(|tracking| tracking.remote.as_str());
         let remote = remote.or_else(|| remotes.iter().copied().find(|&r| r == DEFAULT_REMOTE));
-        if let Some(remote) = remote {
-            let address = self.fetch_address(remote, upstream.is_some())?;
-            // A remote with no address cannot be fetched from.
-            status.fetch_from = address.is_some().then(|| remote.to_owned());
-            status.address = address;
-        }
-        let destination = match (&upstream, &status.address) {
-            (Some((tracking, _)), Some(address)) => self.destination(tracking, address)?,
+        // As git prints it. It may hold a login, so only its parts are kept.
+        let fetch_url = match remote {
+            Some(remote) => self.fetch_url(remote, upstream.is_some())?,
+            None => None,
+        };
+        status.address = fetch_url.as_deref().map(RemoteAddr::parse);
+        // A remote with no address cannot be fetched from.
+        status.fetch_from = remote.filter(|_| fetch_url.is_some()).map(str::to_owned);
+        let destination = match (&upstream, &fetch_url) {
+            (Some((tracking, _)), Some(fetch_url)) => self.destination(tracking, fetch_url)?,
             _ => None,
         };
         let operation = self.operation()?;
@@ -559,9 +561,9 @@ impl Reader<'_> {
         id.map(Some).ok_or_else(unexpected)
     }
 
-    /// Where a remote is fetched from. None if it has no address, which is an
+    /// The address a remote is fetched from, as git prints it. None if it has no address, which is an
     /// error if the branch needs one.
-    fn fetch_address(&self, remote: &str, needed: bool) -> Result<Option<RemoteAddr>, ReadError> {
+    fn fetch_url(&self, remote: &str, needed: bool) -> Result<Option<String>, ReadError> {
         let out = self.run(&["remote", "get-url", remote])?;
         if !needed && out.end == End::Exited(NO_SUCH_REMOTE) {
             return Ok(None);
@@ -569,14 +571,14 @@ impl Reader<'_> {
         let unexpected = || ReadError::unexpected("remote get-url");
         let out = String::from_utf8(succeeded(out)?).map_err(|_| unexpected())?;
         let url = one_line(&out).ok_or_else(unexpected)?;
-        Ok(Some(RemoteAddr::parse(url)))
+        Ok(Some(url.to_owned()))
     }
 
     /// Where a push goes, if that is the upstream, at its one address.
     fn destination(
         &self,
         tracking: &Tracking,
-        fetch_address: &RemoteAddr,
+        fetch_url: &str,
     ) -> Result<Option<Destination>, ReadError> {
         let command = ["remote", "get-url", "--push", "--all", &tracking.remote];
         let urls = self.text("remote get-url", &command)?;
@@ -586,7 +588,9 @@ impl Reader<'_> {
             return Ok(None);
         };
         let address = RemoteAddr::parse(push_url);
-        if tracking.push != tracking.upstream || address != *fetch_address {
+        let same_repo =
+            push_url == fetch_url || address.same_github_repo(&RemoteAddr::parse(fetch_url));
+        if tracking.push != tracking.upstream || !same_repo {
             return Ok(None);
         }
         Ok(Some(Destination {

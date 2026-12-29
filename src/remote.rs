@@ -57,6 +57,16 @@ impl RemoteAddr {
         }
     }
 
+    /// Whether both are the same repo on github.com, where HTTPS and SSH
+    /// addresses, with any login, are known to name one repo.
+    ///
+    /// Equality is not enough for any other host: `me@host:a/b` is a path from
+    /// the home folder of `me`, and `me@host:/a/b` one from the root, yet both
+    /// parse to the same parts.
+    pub fn same_github_repo(&self, other: &Self) -> bool {
+        matches!(self, Self::Hosted { host, .. } if host == GITHUB_HOST) && self == other
+    }
+
     /// The page for the repo, or for a commit in it. None unless the host is github.com.
     pub fn page(&self, commit: Option<&CommitId>) -> Option<PageUrl> {
         let Self::Hosted { host, owner, repo } = self else {
