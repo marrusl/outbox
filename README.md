@@ -4,9 +4,9 @@
 or pulls them by name. You list the folders your repos live in once, and it
 finds the repos on its own. It runs on macOS and Fedora.
 
-It is at an early stage. The plain commands and the first-run setup work. The
-full screen view is still being built, so for now `outbox` on its own only runs
-the setup, and once you have a config it points you to `outbox status`.
+It is at an early stage. The plain commands and the first-run setup work. On its
+own, `outbox` opens a full screen view that fetches and shows your repos and their
+commits. It cannot push or pull yet, so for now use the commands for that.
 
 ## Install
 
@@ -43,8 +43,9 @@ Found 3 repos:
   website  ~/Work/website
 
 Save to ~/.config/outbox/config.toml? [Y/n]
-Saved. Try "outbox status".
 ```
+
+Once the config is saved, the full screen view opens.
 
 The suggestion in brackets is the folder you are in, or the folder that holds it
 if you are inside a repo. It never suggests your home folder or anything above
@@ -52,7 +53,8 @@ it. You can name single repos as well as folders of repos. A folder with no repo
 in it is refused, and you are asked again.
 
 Nothing is written until you answer the last question with Enter, `y` or `yes`.
-An existing config is never replaced. The setup contacts no remote.
+An existing config is never replaced. The setup contacts no remote, but the view
+that opens after it fetches.
 
 ## Commands
 
@@ -125,7 +127,7 @@ may or may not have arrived, and is reported as `unknown`.
 |---|---|
 | 0 | Everything asked for was done, or there was nothing to do |
 | 1 | Something failed, was skipped or was declined |
-| 2 | Bad usage, a bad or missing config, no terminal for `push`, or `outbox` alone while there is no full screen view |
+| 2 | Bad usage, a bad or missing config, or no terminal for `push` or for `outbox` alone |
 | 130 | Stopped by Ctrl+C |
 
 `status` exits 0 when repos are blocked, and 1 when a fetch fails or a repo
