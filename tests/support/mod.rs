@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use outbox::discover::Repo;
-use outbox::git::{CommitId, Git};
+use outbox::git::{CommitId, Git, own_session};
 use outbox::text::Clean;
 
 /// Git settings for every test. No upkeep, so git leaves no process behind.
@@ -109,6 +109,33 @@ impl World {
         let hooks = repo.join(".git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         executable(&hooks.join(name), &format!("#!/bin/sh\n{script}\n"));
+    }
+
+    /// Write a config whose text may use `{w}` for the world's folder; return its path.
+    pub fn config(&self, text: &str) -> PathBuf {
+        let path = self.path().join("config.toml");
+        let text = text.replace("{w}", self.path().to_str().unwrap());
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// The binary with this world's environment and no terminal, not yet started.
+    /// It gets no config here, and a debug build refuses to run without one.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_outbox"));
+        command
+            .args(args)
+            .envs(self.env())
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(self.path())
+            .stdin(Stdio::null());
+        own_session(&mut command);
+        command
+    }
+
+    /// Run the binary with this world's environment and no terminal.
+    pub fn outbox(&self, args: &[&str]) -> std::process::Output {
+        self.command(args).output().unwrap()
     }
 
     fn home(&self) -> PathBuf {

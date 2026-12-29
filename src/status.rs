@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::discover::Repo;
 use crate::git::{CommitId, End, Git, GitOutput};
 use crate::remote::RemoteAddr;
-use crate::text::{Clean, HIDDEN};
+use crate::text::{Clean, HIDDEN, width};
 
 /// How long one git command in a read may take.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -32,6 +32,8 @@ const NO_SUCH_REF: i32 = 1;
 const DEFAULT_REMOTE: &str = "origin";
 /// Branches that are not worth naming in the State column.
 const MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+/// How wide the push and pull columns are.
+const COUNT_WIDTH: usize = 4;
 const REMOTE_REFS: &str = "refs/remotes/";
 pub(crate) const BRANCH_REFS: &str = "refs/heads/";
 /// How git lists a tag next to a commit.
@@ -328,6 +330,41 @@ impl RepoStatus {
             _ => Clean::default(),
         }
     }
+}
+
+/// One table row: name, push, pull and state, with a zero count left blank.
+pub fn row(name: &str, push: &str, pull: &str, state: &str, name_width: usize) -> String {
+    let count = |text| if text == "0" { "" } else { text };
+    let (push, pull) = (count(push), count(pull));
+    // By hand, because the padding of `format!` counts characters, not columns.
+    let gap = " ".repeat(name_width.saturating_sub(width(name)));
+    let line = format!("  {name}{gap} {push:>COUNT_WIDTH$} {pull:>COUNT_WIDTH$}  {state}");
+    line.trim_end().to_owned()
+}
+
+/// "5 repos, 75 commits to push, 2 repos blocked", or None with nothing to push.
+pub fn summary_line(statuses: &[RepoStatus]) -> Option<String> {
+    let waiting = || {
+        let counts = statuses.iter().map(|s| (s, s.push_count().unwrap_or(0)));
+        counts.filter(|&(_, count)| count > 0)
+    };
+    let commits = waiting().map(|(_, count)| count).sum();
+    if commits == 0 {
+        return None;
+    }
+    let repos = counted(waiting().count(), "repo");
+    let mut line = format!("{repos}, {} to push", counted(commits, "commit"));
+    let blocked = waiting().filter(|(status, _)| status.push.is_err()).count();
+    if blocked > 0 {
+        line += &format!(", {} blocked", counted(blocked, "repo"));
+    }
+    Some(line)
+}
+
+/// "1 repo", "2 repos".
+fn counted(count: usize, thing: &str) -> String {
+    let ending = if count == 1 { "" } else { "s" };
+    format!("{count} {thing}{ending}")
 }
 
 /// Read a repo from local data only.
@@ -900,6 +937,36 @@ mod tests {
                 (state, count)
             );
         }
+    }
+
+    #[test]
+    fn the_summary_counts_what_waits_to_go_out() {
+        let example = [
+            sample("notes", 54, 0),
+            sample("api", 12, 0),
+            sample("website", 5, 0),
+            sample("tools", 0, 3),
+            sample_blocked("drafts", 3, Block::NoRemote),
+            sample_blocked("site", 1, Block::Diverged),
+        ];
+        let line = "5 repos, 75 commits to push, 2 repos blocked";
+        assert_eq!(summary_line(&example).as_deref(), Some(line));
+        let one = summary_line(&[sample("api", 1, 0)]);
+        assert_eq!(one.as_deref(), Some("1 repo, 1 commit to push"));
+        assert_eq!(
+            summary_line(&[sample_blocked("api", 2, Block::PullOnly)]),
+            None
+        );
+        assert_eq!(summary_line(&[]), None);
+    }
+
+    #[test]
+    fn a_row_leaves_a_zero_count_blank() {
+        assert_eq!(
+            row("api", "0", "2", "diverged", 5),
+            "  api           2  diverged"
+        );
+        assert_eq!(row("api", "10", "0", "", 5), "  api     10");
     }
 
     #[test]

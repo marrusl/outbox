@@ -1,0 +1,300 @@
+//! The plain commands, run as a person runs them. Every run names a throwaway
+//! config.
+
+mod support;
+
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use support::World;
+
+/// What it wrote to stdout.
+fn text(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+/// What it wrote to stderr.
+fn errors(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+/// Its exit code.
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap()
+}
+
+#[test]
+fn status_prints_the_table() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.repo("website");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]\nrepos = [\"{w}/gone\"]");
+    let out = w.outbox(&["status", "--config", c.to_str().unwrap()]);
+    let want = [
+        "  Repo     push pull  State",
+        "  api         1",
+        "  gone                not found",
+        "  website",
+        "",
+    ];
+    assert_eq!(text(&out), want.join("\n"));
+    assert_eq!(code(&out), 0);
+}
+
+#[test]
+fn status_fetch_reports_failures() {
+    let w = World::new();
+    w.repo("api");
+    std::fs::remove_dir_all(w.path().join("remotes")).unwrap();
+    let c = w.config("roots = [\"{w}/work\"]");
+    let c = c.to_str().unwrap();
+    assert_eq!(code(&w.outbox(&["status", "--config", c])), 0);
+    let out = w.outbox(&["status", "--fetch", "--config", c]);
+    assert!(text(&out).contains("fetch failed"));
+    assert_eq!(code(&out), 1);
+}
+
+#[test]
+fn summary_never_fails_a_greeting() {
+    const PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
+    let w = World::new();
+    let r = w.repo("api");
+    let run = |config: &str| {
+        let c = w.config(config);
+        let out = w.outbox(&["summary", "--config", c.to_str().unwrap()]);
+        assert_eq!((code(&out), out.stderr.len()), (0, 0));
+        text(&out)
+    };
+    assert_eq!(run("roots = [\"{w}/work\"]"), "");
+    assert_eq!(run("rots = []"), PROBLEM);
+    w.commit(&r, "two");
+    assert_eq!(run("roots = [\"{w}/work\"]"), "1 repo, 1 commit to push\n");
+    assert_eq!(
+        run("roots = [\"{w}/work\", \"{w}/gone\"]"),
+        format!("1 repo, 1 commit to push\n{PROBLEM}")
+    );
+}
+
+#[test]
+fn names_without_a_verb_run_nothing() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.repo("website");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]");
+    for (words, want) in [
+        (
+            &["API", "website"][..],
+            "outbox: say what to do with them, for example: outbox push API website\n",
+        ),
+        (
+            &["psuh"],
+            "outbox: unknown command \"psuh\". Did you mean push?\n",
+        ),
+        (&["api", "push"], "outbox: unknown command \"api\".\n"),
+    ] {
+        let out = w.outbox(&[words, &["--config", c.to_str().unwrap()]].concat());
+        assert_eq!(
+            (
+                code(&out),
+                text(&out).as_str(),
+                String::from_utf8_lossy(&out.stderr).as_ref()
+            ),
+            (2, "", want)
+        );
+    }
+}
+
+#[test]
+fn config_problems_stop_other_commands() {
+    let w = World::new();
+    let bad = w.config("depth = 3\nrots = []");
+    let out = w.outbox(&["status", "--config", bad.to_str().unwrap()]);
+    assert_eq!(code(&out), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("line 2"));
+    let out = w.outbox(&["status", "--config", "/nope.toml"]);
+    assert_eq!(code(&out), 2);
+    let none = w.config("");
+    let out = w.outbox(&["status", "--config", none.to_str().unwrap()]);
+    assert_eq!(
+        (code(&out), text(&out).starts_with("No repos found")),
+        (0, true)
+    );
+    // Debug builds, which is what tests run, never fall back to the real config.
+    let out = w.outbox(&["status"]);
+    assert_eq!(code(&out), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--config"));
+}
+
+#[test]
+fn an_unreadable_repo_is_a_failure_and_a_setup_problem() {
+    let w = World::new();
+    let r = w.repo("api");
+    std::fs::write(r.join(".git/HEAD"), "nonsense").unwrap();
+    let c = w.config("roots = [\"{w}/work\"]");
+    let c = c.to_str().unwrap();
+    let out = w.outbox(&["status", "--config", c]);
+    assert!(text(&out).contains("read failed"));
+    assert_eq!(code(&out), 1);
+    let out = w.outbox(&["summary", "--config", c]);
+    assert_eq!(text(&out), "outbox: setup problem, run \"outbox status\"\n");
+    assert_eq!(code(&out), 0);
+}
+
+#[test]
+fn pull_only_repos_count_for_nothing() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]\n[[rule]]\npath = \"{w}/work/api\"\npush = false");
+    let c = c.to_str().unwrap();
+    assert_eq!(text(&w.outbox(&["summary", "--config", c])), "");
+    let table = text(&w.outbox(&["status", "--config", c]));
+    assert_eq!(
+        table,
+        "  Repo  push pull  State\n  api              pull only\n"
+    );
+}
+
+#[test]
+fn most_commits_come_first_and_wide_names_line_up() {
+    let w = World::new();
+    w.repo("api");
+    // Each of these two characters takes two columns.
+    for (name, commits) in [("\u{65e5}\u{8a18}", 1), ("notes", 2)] {
+        let r = w.repo(name);
+        for _ in 0..commits {
+            w.commit(&r, "more");
+        }
+    }
+    // An escape sequence, which must not reach the terminal.
+    w.repo("web\u{1b}[31msite");
+    let c = w.config("roots = [\"{w}/work\"]");
+    let out = w.outbox(&["status", "--config", c.to_str().unwrap()]);
+    let want = [
+        "  Repo         push pull  State",
+        "  notes           2",
+        "  \u{65e5}\u{8a18}            1",
+        "  api",
+        "  web[31msite",
+        "",
+    ];
+    assert_eq!(text(&out), want.join("\n"));
+}
+
+#[test]
+fn a_reader_that_left_is_not_an_error() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]");
+    for command in ["status", "summary"] {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let out = w
+            .command(&[command, "--config", c.to_str().unwrap()])
+            .stdout(std::os::fd::OwnedFd::from(writer))
+            .output()
+            .unwrap();
+        assert_eq!((code(&out), errors(&out).as_str()), (0, ""), "{command}");
+    }
+}
+
+#[test]
+fn output_that_cannot_be_written_is_an_error_only_for_status() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]");
+    for (command, want) in [("status", 1), ("summary", 0)] {
+        // A socket that is full and does not wait.
+        let (_reader, writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        while std::io::Write::write(&mut &writer, &[0; 1024]).is_ok() {}
+        let out = w
+            .command(&[command, "--config", c.to_str().unwrap()])
+            .stdout(std::os::fd::OwnedFd::from(writer))
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), want, "{command}");
+        assert_eq!(errors(&out).lines().count(), want as usize, "{command}");
+    }
+}
+
+#[test]
+fn one_interrupt_ends_a_stalled_read() {
+    let w = World::new();
+    let r = w.repo("api");
+    let mark = w.path().join("stalled");
+    w.hook(&r, "stall", &format!("echo >{}; sleep 60", mark.display()));
+    let hook = r.join(".git/hooks/stall");
+    w.sh(&r, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    let c = w.config("roots = [\"{w}/work\"]");
+    for (command, want) in [("status", 130), ("summary", 0)] {
+        let mut child = w
+            .command(&[command, "--config", c.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&mark);
+        std::fs::remove_file(&mark).unwrap();
+        let interrupted = Instant::now();
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = child.wait().unwrap();
+        assert!(interrupted.elapsed() < Duration::from_secs(5), "{command}");
+        let mut printed = String::new();
+        child.stdout.unwrap().read_to_string(&mut printed).unwrap();
+        child.stderr.unwrap().read_to_string(&mut printed).unwrap();
+        assert_eq!(
+            (status.code(), printed.as_str()),
+            (Some(want), ""),
+            "{command}"
+        );
+    }
+}
+
+/// Wait until this file is there.
+fn wait_for(file: &Path) {
+    let started = Instant::now();
+    while !file.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never appeared"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn what_is_not_built_says_so() {
+    let w = World::new();
+    let c = w.config("");
+    let c = c.to_str().unwrap();
+    for (words, want) in [
+        (
+            &[][..],
+            "The full screen view is not built yet. Try \"outbox status\".\n",
+        ),
+        (&["push", "api"], "outbox: push is not built yet.\n"),
+        (&["pull"], "outbox: pull is not built yet.\n"),
+    ] {
+        let out = w.outbox(&[words, &["--config", c]].concat());
+        assert_eq!(
+            (code(&out), text(&out).as_str(), errors(&out).as_str()),
+            (2, "", want)
+        );
+    }
+}
