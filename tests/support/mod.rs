@@ -1,0 +1,140 @@
+//! Throwaway repos for the tests. Nothing here reaches a real repo or remote.
+
+// Each test binary uses only part of this file.
+#![allow(dead_code)]
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use outbox::git::{CommitId, Git};
+
+/// Git settings for every test. No upkeep, so git leaves no process behind.
+const GIT_CONFIG: &str = "\
+[user]
+\tname = Example
+\temail = example@example.invalid
+[gc]
+\tauto = 0
+[maintenance]
+\tauto = false
+";
+
+/// A temporary folder that holds repos, their bare remotes and a home folder.
+/// It is deleted when dropped.
+pub struct World {
+    dir: tempfile::TempDir,
+}
+
+impl World {
+    /// An empty world with its own git settings.
+    pub fn new() -> Self {
+        let world = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(world.home()).unwrap();
+        std::fs::write(world.git_config(), GIT_CONFIG).unwrap();
+        world
+    }
+
+    /// The temporary folder with symlinks resolved (macOS's is behind one).
+    pub fn path(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    /// The variables that keep git away from the real home folder and network.
+    pub fn env(&self) -> Vec<(OsString, OsString)> {
+        vec![
+            ("HOME".into(), self.home().into()),
+            ("GIT_CONFIG_GLOBAL".into(), self.git_config().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+        ]
+    }
+
+    /// A `Git` that uses this world's variables.
+    pub fn git(&self) -> Git {
+        Git::with_env(self.env())
+    }
+
+    /// Run git, panic on failure, return trimmed output.
+    pub fn sh(&self, dir: &Path, args: &[&str]) -> String {
+        let out = self.git().run(dir, args, None).unwrap();
+        assert!(
+            out.ok(),
+            "git {args:?}: {:?}: {}",
+            out.end,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// work/<name>, on main, with one commit pushed to remotes/example/<name>.git.
+    pub fn repo(&self, name: &str) -> PathBuf {
+        let repo = self.path().join("work").join(name);
+        let remote = self.remote(name);
+        let (repo_arg, remote_arg) = (repo.to_str().unwrap(), remote.to_str().unwrap());
+        let root = self.path();
+        self.sh(&root, &["init", "-q", "--bare", "-b", "main", remote_arg]);
+        self.sh(&root, &["init", "-q", "-b", "main", repo_arg]);
+        self.sh(&repo, &["remote", "add", "origin", remote_arg]);
+        self.commit(&repo, "one");
+        self.sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        repo
+    }
+
+    /// Add an empty commit to the current branch.
+    pub fn commit(&self, repo: &Path, subject: &str) -> CommitId {
+        self.sh(repo, &["commit", "-q", "--allow-empty", "-m", subject]);
+        CommitId::parse(&self.sh(repo, &["rev-parse", "HEAD"])).unwrap()
+    }
+
+    /// The bare remote's commit for a branch, or "" if it has none.
+    pub fn remote_tip(&self, name: &str, branch: &str) -> String {
+        let full_ref = format!("refs/heads/{branch}");
+        self.sh(
+            &self.remote(name),
+            &["for-each-ref", "--format=%(objectname)", &full_ref],
+        )
+    }
+
+    /// Write an executable .git/hooks/<name>.
+    pub fn hook(&self, repo: &Path, name: &str, script: &str) {
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        executable(&hooks.join(name), &format!("#!/bin/sh\n{script}\n"));
+    }
+
+    fn home(&self) -> PathBuf {
+        self.path().join("home")
+    }
+
+    fn git_config(&self) -> PathBuf {
+        self.home().join("gitconfig")
+    }
+
+    fn remote(&self, name: &str) -> PathBuf {
+        self.path()
+            .join("remotes/example")
+            .join(format!("{name}.git"))
+    }
+}
+
+/// Write an executable file.
+///
+/// A shell writes it, not this process. Tests run in threads, and a git that
+/// another thread starts would briefly hold a copy of our open file. Linux
+/// refuses to run a file that is open for writing ("Text file busy").
+pub fn executable(path: &Path, text: &str) {
+    let mut shell = Command::new("/bin/sh")
+        .args(["-c", r#"cat >"$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    input.write_all(text.as_bytes()).unwrap();
+    drop(input);
+    assert!(shell.wait().unwrap().success());
+}
