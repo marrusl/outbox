@@ -51,7 +51,10 @@ const FIXED_ROWS: u16 = 6;
 const SPARE_ROWS: u16 = 4;
 const TITLE_ROWS: usize = 2;
 
-const HINT: &str = "space select | a all | p pull | P push | enter commits | o GitHub | ? help";
+const HINT: &str = "space select | a all | p pull | P push | enter commits | esc quit | ? help";
+/// In the table while repos are selected.
+const HINT_SELECTED: &str =
+    "space select | a all | p pull | P push | enter commits | esc clear | ? help";
 /// In a list with a commit to open.
 const HINT_IN_LIST: &str =
     "space select | p pull | P push | enter open | esc back | o GitHub | ? help";
@@ -108,7 +111,7 @@ const KEYS: [(&str, &str); 15] = [
     ),
     (
         "Esc",
-        "Go back, or clear the selection. Never quits or stops a run",
+        "Go back, clear the selection, then quit. Never stops a run",
     ),
     ("Tab", "Switch panes when two are shown"),
     (
@@ -275,6 +278,7 @@ fn hint_for(app: &App) -> &'static str {
         };
     }
     match (app.screen, app.running(), app.output_open) {
+        (Screen::Repos, false, false) if app.any_selected() => HINT_SELECTED,
         (Screen::Repos, false, false) => HINT,
         (Screen::Repos, false, true) => HINT_WITH_OUTPUT,
         (Screen::Commits | Screen::Commit, false, _) => HINT_IN_COMMITS,
@@ -1244,12 +1248,15 @@ mod tests {
         };
         let mut a = demo();
         let normal = "4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.";
-        assert_eq!(bottom(&a), ["", normal, HINT]);
+        assert_eq!(bottom(&a), ["", normal, HINT_SELECTED]);
         // Too long for the rest of the first row, but not for a row.
         let address = format!("https://github.com/example/{}", "r".repeat(50));
         let page = RemoteAddr::parse(&address).page(None).unwrap();
         a.update(Msg::NotOpened(page));
-        assert_eq!(bottom(&a), ["No browser here. Open", &address, HINT]);
+        assert_eq!(
+            bottom(&a),
+            ["No browser here. Open", &address, HINT_SELECTED]
+        );
         // Too long for one row, so it uses the first one too. Nothing is lost.
         let id = sample("api", 1, 0).unpushed[0].id.clone();
         let page = RemoteAddr::parse("https://github.com/example/bootstrap-website");
@@ -1259,7 +1266,7 @@ mod tests {
         let rows = bottom(&a);
         assert_eq!(
             (format!("{}{}", rows[0], rows[1]), rows[2].as_str()),
-            (line, HINT)
+            (line, HINT_SELECTED)
         );
     }
 
@@ -1271,7 +1278,7 @@ mod tests {
             let text = text(&screen(a, 80, 24));
             assert_eq!(text.lines().last(), Some(offered));
         };
-        offers(&mut a, "g", HINT);
+        offers(&mut a, "g", HINT_SELECTED);
         offers(&mut a, "Enter", HINT_IN_LIST);
         offers(&mut a, "Enter", HINT_IN_COMMITS);
         offers(&mut a, "?", HINT_IN_HELP);
@@ -1644,10 +1651,43 @@ mod tests {
             ("g", HINT_WITH_OUTPUT),
             ("Enter", HINT_IN_COMMITS),
             ("Esc", HINT_WITH_OUTPUT),
+            ("Esc", HINT_SELECTED),
             ("Esc", HINT),
         ] {
             press(&mut a, keys);
             assert_eq!(hint(&a), want, "{keys}");
+        }
+    }
+
+    #[test]
+    fn the_hint_of_the_main_screen_says_what_esc_does() {
+        let mut selected = demo();
+        press(&mut selected, "a");
+        let mut closed = demo_run(false);
+        press(&mut closed, "Esc");
+        for (name, mut a, want) in [
+            ("nothing selected", app(&[sample("api", 1, 0)]), "esc quit"),
+            ("no repos", app(&[]), "esc quit"),
+            ("selected", selected, "esc clear"),
+            ("output", demo_run(true), "esc close"),
+            ("run with output", demo_run(false), "esc close"),
+            ("run", closed, ""),
+        ] {
+            let hint = hint_for(&a);
+            assert!(hint.len() <= MIN.0.into(), "{name}: {hint}");
+            let mut parts = hint.split(" | ");
+            let esc = parts.find(|part| part.starts_with("esc"));
+            assert_eq!(esc.unwrap_or_default(), want, "{name}");
+            let state = |a: &App| (a.output_open, a.rows.iter().any(|row| row.selected));
+            let before = state(&a);
+            let quits = press(&mut a, "Esc") == [Effect::Quit];
+            let does = match (quits, before, state(&a)) {
+                (true, _, _) => "esc quit",
+                (_, (true, _), (false, _)) => "esc close",
+                (_, (_, true), (_, false)) => "esc clear",
+                _ => "",
+            };
+            assert_eq!(does, want, "{name}");
         }
     }
 

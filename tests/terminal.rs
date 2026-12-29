@@ -117,6 +117,23 @@ fn opens_fetches_and_restores_the_terminal() {
 }
 
 #[test]
+fn esc_alone_quits_and_an_arrow_key_does_not() {
+    let w = World::new();
+    w.repo("api");
+    w.repo("website");
+    let mut t = open(&w, &[]);
+    t.wait_screen("Everything is pushed");
+    // Both begin with the byte that Esc sends.
+    for (arrow, highlighted) in [("\x1b[B", "> website"), ("\x1b[A", "> api")] {
+        t.send(arrow);
+        t.wait_screen(highlighted);
+    }
+    t.send("\x1b");
+    assert_eq!(t.exit_code(), 0);
+    assert_restored(&t);
+}
+
+#[test]
 fn a_bad_config_never_opens_the_screen() {
     let w = World::new();
     let c = w.config("rots = []");

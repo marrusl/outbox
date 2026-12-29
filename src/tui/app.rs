@@ -1439,8 +1439,8 @@ impl App {
             }
             // What a run is about stays as it is until the run is over.
             KeyCode::Esc | KeyCode::Char(' ' | 'a' | 'p' | 'P' | 'r') if running => {}
-            KeyCode::Esc => self.select_all(false),
-            KeyCode::Char('q') => return Some(Effect::Quit),
+            KeyCode::Esc if self.any_selected() => self.select_all(false),
+            KeyCode::Esc | KeyCode::Char('q') => return Some(Effect::Quit),
             KeyCode::Enter if self.screen == Screen::Repos && !self.rows.is_empty() => {
                 self.screen = Screen::Commits;
             }
@@ -1478,6 +1478,11 @@ impl App {
             code => self.go(code),
         }
         None
+    }
+
+    /// Whether Esc has a selection to clear before it quits.
+    pub fn any_selected(&self) -> bool {
+        self.rows.iter().any(|row| row.selected)
     }
 
     fn select_all(&mut self, selected: bool) {
@@ -1765,7 +1770,7 @@ pub(super) mod tests {
         assert_eq!(a.screen, Screen::Repos);
         press(&mut a, "? Esc");
         assert!(!a.help && selected(&a) == ["b"]);
-        assert_eq!(press(&mut a, "Esc Esc Esc"), []);
+        assert_eq!(press(&mut a, "Esc"), []);
         assert_eq!(selected(&a).len(), 0);
         press(&mut a, "Tab");
         assert_eq!(a.screen, Screen::Commits);
@@ -1775,6 +1780,74 @@ pub(super) mod tests {
         assert_eq!(press(&mut a, "^C"), [Effect::Interrupt]);
         press(&mut a, "Esc");
         assert_eq!(press(&mut a, "q"), [Effect::Quit]);
+    }
+
+    #[test]
+    fn esc_goes_back_one_step_at_a_time_and_then_quits() {
+        type Start = fn() -> App;
+        let table: Start = || app(&three());
+        let pulling: Start = || {
+            let mut a = App::new();
+            a.update(Msg::Loaded(vec![sample("a", 0, 1)], Empty::default()));
+            assert_eq!(press(&mut a, "p"), []); // waits for the fetch
+            assert!(a.running());
+            a
+        };
+        let pushing: Start = || {
+            let mut a = confirming();
+            press(&mut a, "y");
+            a
+        };
+        let after = |outcome| {
+            let mut a = pushing();
+            finish(&mut a, "a", Outcome::Pushed(2), 0);
+            finish(&mut a, "b", outcome, 1);
+            a.update(Msg::BatchDone);
+            a
+        };
+        let too_small = || {
+            let mut a = table();
+            a.set_window(79, 24);
+            a
+        };
+        // How it starts, the keys before, how many times Esc does something
+        // else first, and whether the next one quits.
+        for (name, mut a, keys, steps, quits) in [
+            ("no repos", app(&[]), "g", 0, true),
+            ("still looking for repos", App::new(), "g", 0, true),
+            ("table", table(), "g", 0, true),
+            ("selection", table(), "a", 1, true),
+            ("help", table(), "?", 1, true),
+            ("help over a selection", table(), "Space ?", 2, true),
+            ("commit list", table(), "Enter", 1, true),
+            ("one commit", table(), "Enter Enter", 2, true),
+            ("push being prepared", table(), "P", 1, true),
+            ("question", confirming(), "G", 2, true),
+            ("question, not armed", unarmed_with(&three()), "G", 2, true),
+            ("output", after(Outcome::Pushed(1)), "g", 1, true),
+            ("output, one left", after(Outcome::PushFailed), "g", 2, true),
+            (
+                "output in front",
+                after(Outcome::Pushed(1)),
+                "Enter",
+                2,
+                true,
+            ),
+            ("run", pushing(), "g", 3, false),
+            ("run, help over the output", pushing(), "Enter ?", 5, false),
+            ("pull waiting for its fetch", pulling(), "g", 3, false),
+            ("window too small", too_small(), "g", 3, false),
+        ] {
+            press(&mut a, keys);
+            let running = a.running();
+            for step in 0..steps {
+                assert_eq!(press(&mut a, "Esc"), [], "{name}, {step}");
+                assert_eq!(a.running(), running, "{name}, {step}");
+            }
+            let last = if quits { vec![Effect::Quit] } else { vec![] };
+            assert_eq!(press(&mut a, "Esc"), last, "{name}");
+            assert_eq!(a.running(), running, "{name}");
+        }
     }
 
     #[test]
@@ -1858,7 +1931,7 @@ pub(super) mod tests {
     #[test]
     fn no_repos_at_all() {
         let mut a = App::new();
-        let keys = "Up Down k j g G PgUp PgDn Space a Enter Tab o ? ? Esc";
+        let keys = "Up Down k j g G PgUp PgDn Space a Enter Tab o ? ? ? Esc";
         assert_eq!(press(&mut a, keys), []);
         assert_eq!(a.status_line(), "Looking for repos.");
         a.update(Msg::Loaded(vec![], Empty::default()));
@@ -2538,7 +2611,7 @@ pub(super) mod tests {
             press(&mut a, "Esc");
             assert!(!a.output_open && state(&a, "a").is_empty());
             assert_eq!(selected(&a), left); // the next Esc clears it
-            press(&mut a, "Esc");
+            assert_eq!(press(&mut a, "Esc").is_empty(), stays);
             assert!(selected(&a).is_empty());
         }
     }

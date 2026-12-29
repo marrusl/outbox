@@ -81,7 +81,7 @@ that opens after it fetches.
                                                     | f5ac4ff add health check
 
 1 selected: 1 commit to push.
-space select | a all | p pull | P push | enter commits | o GitHub | ? help
+space select | a all | p pull | P push | enter commits | esc clear | ? help
 ```
 
 The left side is the same table that `outbox status` prints, explained under
@@ -103,7 +103,7 @@ at a time, and Enter opens the commits.
 | `p` | Pull the selected repos, or the highlighted one |
 | `P` | Push, same rule, after confirmation |
 | Enter | Open the repo's commits or a run's output, then one commit |
-| Esc | Go back, or clear the selection. Never quits or stops a run |
+| Esc | Go back, clear the selection, then quit. Never stops a run |
 | Tab | Switch panes when two are shown |
 | `o` | Open on GitHub: the commit if it is there, or the repo |
 | `r` | Find repos again, fetch, refresh and re-sort |
