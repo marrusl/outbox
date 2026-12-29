@@ -23,7 +23,9 @@ pub struct Repo {
     pub label: Clean,
     /// Whether the rules let it be pushed. Never true for a missing entry.
     pub may_push: bool,
-    /// Listed in the config but not there, or not a repo.
+    /// Listed in the config but not there, or not a repo. Also a rule whose path
+    /// is not there, and a `push = false` rule that covers no repo in the list,
+    /// unless its path is excluded.
     pub missing: bool,
 }
 
@@ -69,6 +71,18 @@ pub fn discover(config: &Config) -> Vec<Repo> {
             }
         }
     }
+    // A rule that protects nothing may be meant for a repo that can still be pushed.
+    let idle: Vec<_> = protected
+        .iter()
+        .filter(|folder| !exclude.iter().any(|path| folder.path.starts_with(path)))
+        .filter(|folder| {
+            !found
+                .iter()
+                .any(|(path, missing)| !missing && folder.covers(path))
+        })
+        .map(|folder| folder.path.clone())
+        .collect();
+    found.extend(idle.into_iter().map(|path| (path, true)));
 
     let (paths, missing): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     let labels = label_all(&paths);
@@ -458,21 +472,22 @@ mod tests {
         ]);
         std::fs::write(t.join("w/api/file"), "").unwrap();
         std::fs::write(t.join("w/api/tree/.git"), "gitdir: elsewhere").unwrap(); // a linked worktree
-        // Each rule, then whether `api` and the `notes` inside it may be pushed.
+        // Each rule, whether `api` and the `notes` inside it may be pushed, and
+        // the row for a rule that covers no repo.
         let wrong: Vec<_> = [
-            ("w/api/.git", false, false, true),
-            ("w/api/src", false, false, true),
-            ("w/api/src/deep", false, false, true),
-            ("w/api/file", false, false, true),
-            ("w/api", false, false, false),
-            ("w/api/notes", false, true, false),
-            ("w/api/notes/.git", false, true, false),
-            ("w/api/tree", false, true, true),
-            ("w/api/tree/src", false, true, true),
-            ("w/api/src", true, true, true),
+            ("w/api/.git", false, false, true, None),
+            ("w/api/src", false, false, true, None),
+            ("w/api/src/deep", false, false, true, None),
+            ("w/api/file", false, false, true, None),
+            ("w/api", false, false, false, None),
+            ("w/api/notes", false, true, false, None),
+            ("w/api/notes/.git", false, true, false, None),
+            ("w/api/tree", false, true, true, Some("tree")),
+            ("w/api/tree/src", false, true, true, Some("src")),
+            ("w/api/src", true, true, true, None),
         ]
         .into_iter()
-        .filter_map(|(path, push, api, notes)| {
+        .filter_map(|(path, push, api, notes, row)| {
             let c = Config {
                 roots: vec![root(t.join("w"), 1)],
                 repos: vec![t.join("w/api/notes")],
@@ -482,16 +497,89 @@ mod tests {
                 }],
                 ..Config::default()
             };
-            let want = [
+            let mut want = vec![
                 ("api".to_owned(), api, false),
                 ("notes".to_owned(), notes, false),
                 ("website".to_owned(), true, false),
             ];
+            want.extend(row.map(|row| (row.to_owned(), false, true)));
+            want.sort();
             let got = rows(&c);
             (got != want).then_some((path, push, got))
         })
         .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_push_rule_that_protects_nothing_shows() {
+        let t = tree(&[
+            "w/api/.git",
+            "w/api/tree",
+            "w/website",
+            "w/group/one/two",
+            "w/old/notes/.git",
+        ]);
+        std::fs::write(t.join("w/api/tree/.git"), "gitdir: elsewhere").unwrap(); // a linked worktree
+        symlink(t.join("w/website"), t.join("w/link")).unwrap();
+        // Each rule, whether `api` may be pushed, and the row the rule adds.
+        let wrong: Vec<_> = [
+            ("w/website", false, true, Some("w/website")),
+            ("w/link", false, true, Some("w/website")),
+            ("w/group", false, true, Some("w/group")),
+            ("w/api/tree", false, true, Some("w/api/tree")),
+            // Left out on purpose.
+            ("w/old", false, true, None),
+            ("w/old/notes", false, true, None),
+            // Protects nothing, and does not say it does.
+            ("w/website", true, true, None),
+            // These cover `api`.
+            ("w/api", false, false, None),
+            ("w/api/.git", false, false, None),
+            ("w", false, false, None),
+        ]
+        .into_iter()
+        .filter_map(|(path, push, api, row)| {
+            let c = Config {
+                roots: vec![root(t.join("w"), 3)],
+                exclude: vec![t.join("w/old")],
+                rules: vec![Rule {
+                    path: t.join(path),
+                    push,
+                }],
+                ..Config::default()
+            };
+            let mut want = vec![(t.join("w/api"), api, false)];
+            want.extend(row.map(|row| (t.join(row), false, true)));
+            want.sort();
+            let mut got: Vec<_> = discover(&c)
+                .into_iter()
+                .map(|r| (r.path, r.may_push, r.missing))
+                .collect();
+            got.sort();
+            (got != want).then_some((path, push, got))
+        })
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_missing_row_does_not_count_as_protected() {
+        let t = tree(&["w/api/.git", "w/website"]);
+        let c = Config {
+            roots: vec![root(t.join("w"), 1)],
+            repos: vec![t.join("w/website/gone")],
+            rules: vec![no_push(t.join("w/website"))],
+            ..Config::default()
+        };
+        assert_eq!(
+            rows(&c),
+            [
+                ("api".into(), true, false),
+                ("gone".into(), false, true),
+                ("website".into(), false, true)
+            ]
+        );
     }
 
     #[test]
