@@ -52,14 +52,14 @@ fn changes_direction(c: char) -> bool {
 }
 
 /// The line without the logins in its addresses: after `://`, everything up to
-/// the last `@` that comes before the next `/` or space.
+/// the last `@` that comes before the next `/`, `?`, `#` or space.
 fn without_logins(line: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(at) = rest.find(AFTER_SCHEME) {
         let (before, after) = rest.split_at(at + AFTER_SCHEME.len());
         kept.push_str(before);
-        let host_end = after.find(['/', ' ']).unwrap_or(after.len());
+        let host_end = after.find(['/', '?', '#', ' ']).unwrap_or(after.len());
         // The last one, because a password may hold an `@` of its own.
         rest = match after[..host_end].rfind('@') {
             Some(login_end) => &after[login_end + 1..],
@@ -183,6 +183,9 @@ mod tests {
             ),
             ("https://https://tok3n@host/x", "https://https://host/x"),
             ("ssh://a@one://b@two", "ssh://one://two"),
+            // A query or a fragment ends the host, so an `@` in it is no login.
+            ("https://host?mail=a@b", "https://host?mail=a@b"),
+            ("https://host#a@b", "https://host#a@b"),
         ] {
             assert_eq!(Clean::new(raw).as_str(), want, "{raw:?}");
         }
