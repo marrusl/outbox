@@ -33,3 +33,14 @@ jobs:
       # The checkout belongs to another user than the container's.
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: scripts/check
+  oldest-rust:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The `rust-version` in Cargo.toml.
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 check --locked --all-targets
