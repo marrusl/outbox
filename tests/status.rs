@@ -615,3 +615,33 @@ fn a_remote_without_an_address_is_not_fetched_from() {
     );
     assert_eq!((s.address, s.fetch_from), (None, None));
 }
+
+#[test]
+fn a_rewritten_history_does_not_hide_what_a_push_would_send() {
+    // Both make git show the last commit as if it came right after the pushed one.
+    let replace = |w: &World, r: &Path| {
+        w.sh(
+            r,
+            &["replace", "--graft", "HEAD", "refs/remotes/origin/main"],
+        );
+    };
+    let graft = |w: &World, r: &Path| {
+        let ids = w.sh(r, &["rev-parse", "HEAD", "refs/remotes/origin/main"]);
+        std::fs::create_dir_all(r.join(".git/info")).unwrap();
+        std::fs::write(r.join(".git/info/grafts"), ids.replace('\n', " ") + "\n").unwrap();
+    };
+    type Rewrite = fn(&World, &Path);
+    let ways: [(&str, Rewrite); 2] = [("replace", replace), ("graft", graft)];
+    for (name, rewrite) in ways {
+        let w = World::new();
+        let r = w.repo("api");
+        let ids = ["two", "three", "four"].map(|subject| w.commit(&r, subject));
+        rewrite(&w, &r);
+        let range = "refs/remotes/origin/main..HEAD";
+        let shown = w.sh(&r, &["rev-list", "--count", range]);
+        assert_eq!(shown, "1", "{name}: git by itself");
+        let s = see(&w, &r);
+        let listed: Vec<_> = s.unpushed.iter().rev().map(|c| c.id.clone()).collect();
+        assert_eq!(listed, ids, "{name}");
+    }
+}

@@ -12,9 +12,17 @@ use crate::text::Clean;
 /// How long one git command in a read may take.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
 
-/// Keeps a partial clone from fetching a missing object by itself. It came with
-/// git 2.45, and an older git ignores it.
-const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
+/// Set on every git in a read, and never on a fetch, pull or push.
+const READ_SETTINGS: [(&str, &str); 3] = [
+    // Keeps a partial clone from fetching a missing object by itself. It came
+    // with git 2.45, and an older git ignores it.
+    ("GIT_NO_LAZY_FETCH", "1"),
+    // A push sends the real commits, so replaced ones must not be shown.
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    // The older way to replace parents, `.git/info/grafts`. This path cannot
+    // exist. An empty file would do, but git warns about any it can open.
+    ("GIT_GRAFT_FILE", "/dev/null/none"),
+];
 /// What `git remote get-url` exits with when the remote has no address.
 const NO_SUCH_REMOTE: i32 = 2;
 /// What `git rev-parse --verify` and `git show-ref --verify` exit with when
@@ -312,9 +320,10 @@ pub fn read_within(git: &Git, repo: &Repo, limit: Duration) -> RepoStatus {
     if repo.missing {
         return status;
     }
-    let (name, value) = NO_LAZY_FETCH;
     let reader = Reader {
-        git: git.setting(name, value),
+        git: READ_SETTINGS
+            .iter()
+            .fold(git.clone(), |git, (name, value)| git.setting(name, value)),
         dir: &repo.path,
         limit,
     };
