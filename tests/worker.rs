@@ -9,14 +9,17 @@ use std::time::Duration;
 
 use outbox::batch::{BatchEvent, Job, Outcome, Report};
 use outbox::config::Source;
-use outbox::push::{PushPlan, Shown};
-use outbox::status::read;
+use outbox::fetch::Seen;
+use outbox::push::{PushPlan, Shown, push};
+use outbox::status::{RepoStatus, read, read_if_changed};
 use outbox::tui::app::{Effect, Msg};
 use outbox::tui::worker::Worker;
-use support::{World, behind, repo_at};
+use support::{World, behind, listing_git, repo_at, tripwire};
 
 /// How long an answer may take.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// Every repo under `work`.
+const CONFIG: &str = "roots = [\"{w}/work\"]\n";
 
 fn worker(w: &World) -> (Worker, Receiver<Msg>) {
     let (tx, rx) = mpsc::channel();
@@ -180,4 +183,292 @@ fn quitting_ends_a_run_and_it_still_reports_every_job() {
         outcomes(&reports(&rx)),
         [Outcome::Unknown, Outcome::NotStarted]
     );
+}
+
+#[test]
+fn a_pass_reads_changes_and_never_contacts_the_remote() {
+    let w = World::new();
+    let r = behind(&w, "api", "theirs");
+    let contacts = tripwire(&w, &r);
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let mut pass = |seen: Seen| {
+        worker.perform(Effect::Recheck(seen));
+        let mut read = None;
+        loop {
+            match rx.recv_timeout(ANSWER_WAIT).unwrap() {
+                Msg::Found(repos, _) => assert_eq!(repos.len(), 1),
+                Msg::Reread(s) => read = Some(*s),
+                Msg::PassDone { config_error } => {
+                    assert_eq!((config_error, contacts()), (None, 0));
+                    return read;
+                }
+                _ => panic!(),
+            }
+        }
+    };
+    let first = pass(Seen::new()).unwrap();
+    assert_eq!(first.to_pull.len(), 0); // the remote is ahead, and nobody has looked
+    let seen = Seen::from([(r.clone(), first.seen.unwrap())]);
+    assert_eq!(pass(seen.clone()), None);
+    w.sh(&r, &["fetch", "-q"]); // an agent fetches
+    assert!(contacts() > 0);
+    let second = pass(seen).unwrap();
+    assert_eq!(second.to_pull.len(), 1);
+    w.sh(&r, &["merge", "-q", "--ff-only", "origin/main"]);
+    w.commit(&r, "two");
+    let third = pass(Seen::from([(r.clone(), second.seen.unwrap())])).unwrap();
+    assert_eq!((third.unpushed.len(), third.to_pull.len()), (1, 0));
+    w.sh(&r, &["push", "-q"]); // and pushes
+    contacts();
+    let fourth = pass(Seen::from([(r.clone(), third.seen.unwrap())])).unwrap();
+    assert_eq!(fourth.unpushed.len(), 0);
+}
+
+#[test]
+fn the_cheap_check_never_feeds_a_push() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let included = w.path().join("included");
+    std::fs::write(&included, "").unwrap();
+    w.sh(&r, &["config", "include.path", included.to_str().unwrap()]);
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    let next = || rx.recv_timeout(ANSWER_WAIT).unwrap();
+    worker.perform(Effect::Refresh);
+    let (Msg::Loaded(..), Msg::Fetched(before)) = (next(), next()) else {
+        panic!()
+    };
+    let confirmed = PushPlan::new(&[(*before).clone()], None)
+        .confirm()
+        .remove(0);
+    std::fs::write(&included, "[remote \"origin\"]\npushurl = /other\n").unwrap();
+    assert_eq!(read_if_changed(&w.git(), &repo_at(&r), before.seen), None); // the known limit
+    worker.perform(Effect::Prepare {
+        ticket: 1,
+        repos: vec![repo_at(&r)],
+        shown: Shown::new(),
+    });
+    let Msg::Planned { plan, .. } = next() else {
+        panic!()
+    };
+    assert_eq!(
+        (plan.is_empty(), plan.notes()),
+        (true, vec!["Skipping api: push elsewhere".to_string()])
+    );
+    assert_eq!(push(&w.git(), &confirmed).0, Outcome::Changed);
+    worker.perform(Effect::Refresh); // opening and `r`
+    let Msg::Loaded(rows, _) = next() else {
+        panic!()
+    };
+    assert_eq!(rows[0].state().as_str(), "push elsewhere");
+}
+
+#[test]
+fn a_stuck_repo_does_not_hold_up_the_others() {
+    let w = World::new();
+    let stuck = w.repo("api");
+    w.hook(&stuck, "stall", "sleep 60");
+    w.sh(
+        &stuck,
+        &[
+            "config",
+            "core.fsmonitor",
+            stuck.join(".git/hooks/stall").to_str().unwrap(),
+        ],
+    );
+    w.repo("notes");
+    w.repo("website");
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    worker.read_limit = Duration::from_secs(2);
+    worker.perform(Effect::Recheck(Seen::new()));
+    let next = || rx.recv_timeout(ANSWER_WAIT).unwrap();
+    let Msg::Found(repos, _) = next() else {
+        panic!()
+    };
+    assert_eq!(repos.len(), 3);
+    let mut read: Vec<_> = (0..2)
+        .map(|_| match next() {
+            Msg::Reread(s) => s.repo.label.to_string(),
+            _ => panic!(),
+        })
+        .collect();
+    read.sort();
+    assert_eq!(read, ["notes", "website"]);
+    let Msg::Reread(s) = next() else { panic!() };
+    assert_eq!(
+        (s.repo.label.as_str(), s.state().as_str()),
+        ("api", "read failed")
+    );
+    assert!(matches!(next(), Msg::PassDone { config_error: None }));
+}
+
+#[test]
+fn a_bad_config_ends_the_pass_with_its_message() {
+    let w = World::new();
+    w.config("rots = []");
+    let (mut worker, rx) = worker(&w);
+    worker.perform(Effect::Recheck(Seen::new()));
+    let msg = rx.recv_timeout(ANSWER_WAIT).unwrap();
+    assert!(
+        matches!(msg, Msg::PassDone { config_error: Some(text) } if text.as_str().contains("line 1"))
+    );
+}
+
+/// One whole pass: the labels it found, what it read, and its last message.
+fn whole_pass(
+    worker: &mut Worker,
+    rx: &Receiver<Msg>,
+    seen: Seen,
+) -> (Vec<String>, Vec<RepoStatus>, Option<String>) {
+    worker.perform(Effect::Recheck(seen));
+    let (mut found, mut read) = (Vec::new(), Vec::new());
+    loop {
+        match rx.recv_timeout(ANSWER_WAIT).expect("the pass ends") {
+            Msg::Found(repos, _) => found.extend(repos.iter().map(|r| r.label.to_string())),
+            Msg::Reread(status) => read.push(*status),
+            Msg::PassDone { config_error } => {
+                return (found, read, config_error.map(|text| text.to_string()));
+            }
+            _ => panic!("not about a pass"),
+        }
+    }
+}
+
+/// What the next pass is given after these reads.
+fn seen(read: &[RepoStatus]) -> Seen {
+    let known = read
+        .iter()
+        .filter_map(|s| Some((s.repo.path.clone(), s.seen?)));
+    known.collect()
+}
+
+#[test]
+fn a_pass_runs_only_git_commands_that_read() {
+    // `remote` is `remote` alone or `remote get-url`.
+    const READS: [&str; 6] = [
+        "for-each-ref",
+        "status",
+        "remote",
+        "show-ref",
+        "rev-parse",
+        "log",
+    ];
+    let w = World::new();
+    let r = behind(&w, "api", "theirs");
+    w.sh(&r, &["fetch", "-q"]);
+    let web = w.repo("website");
+    w.commit(&web, "two");
+    w.sh(&w.repo("notes"), &["switch", "-qc", "x"]);
+    w.config(CONFIG);
+    let (git, commands) = listing_git(&w, "");
+    let source = Source {
+        path: w.path().join("config.toml"),
+        home: w.path(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut worker = Worker::new(git, source, tx);
+    let subcommands = || {
+        let command = |line: String| {
+            let mut words = line.split(' ').map(str::to_owned).peekable();
+            while words
+                .peek()
+                .is_some_and(|word| word == "-C" || word == "-c")
+            {
+                words.nth(1);
+            }
+            let words: Vec<_> = words.collect();
+            assert!(
+                words[0] != "remote"
+                    || matches!(words.get(1).map(String::as_str), None | Some("get-url")),
+                "{line}"
+            );
+            words[0].clone()
+        };
+        commands().into_iter().map(command).collect::<Vec<_>>()
+    };
+    let (found, read, _) = whole_pass(&mut worker, &rx, Seen::new());
+    assert_eq!((found.len(), read.len()), (3, 3));
+    let run = subcommands();
+    assert!(
+        run.iter().all(|name| READS.contains(&name.as_str())),
+        "{run:?}"
+    );
+    assert!(
+        READS.iter().all(|name| run.iter().any(|r| r == name)),
+        "{run:?}"
+    );
+    // With nothing new, two for each repo.
+    assert!(whole_pass(&mut worker, &rx, seen(&read)).1.is_empty());
+    let mut run = subcommands();
+    run.sort();
+    assert_eq!(run, [["for-each-ref"; 3], ["status"; 3]].concat());
+}
+
+#[test]
+fn a_pass_follows_the_rules_and_folders_of_the_config() {
+    let w = World::new();
+    w.repo("api");
+    w.repo("website");
+    let (mut worker, rx) = worker(&w);
+    w.config(CONFIG);
+    let (_, read, _) = whole_pass(&mut worker, &rx, Seen::new());
+    let seen = seen(&read);
+    let rule = "[[rule]]\npath = \"{w}/work/api\"\npush = false\n";
+    w.config(&format!("{CONFIG}{rule}"));
+    let (found, read, _) = whole_pass(&mut worker, &rx, seen.clone());
+    assert_eq!((found.len(), read.len()), (2, 1)); // only the one that differs
+    assert_eq!(
+        (read[0].repo.label.as_str(), read[0].state().as_str()),
+        ("api", "pull only")
+    );
+    w.config(&[CONFIG, "exclude = [\"{w}/work/api\"]\n"].concat());
+    assert_eq!(
+        whole_pass(&mut worker, &rx, seen.clone()),
+        (vec!["website".into()], vec![], None)
+    );
+    w.config("roots = [\"{w}/gone\"]\n");
+    let (found, read, _) = whole_pass(&mut worker, &rx, seen);
+    assert_eq!(
+        (found, read[0].state().as_str()),
+        (vec!["gone".into()], "not found")
+    );
+    w.config("");
+    assert_eq!(
+        whole_pass(&mut worker, &rx, Seen::new()),
+        (vec![], vec![], None)
+    );
+    std::fs::remove_file(w.path().join("config.toml")).unwrap();
+    let (found, _, error) = whole_pass(&mut worker, &rx, Seen::new());
+    assert!(found.is_empty() && error.unwrap().contains("no config"));
+}
+
+#[test]
+fn quitting_during_a_pass_still_ends_it() {
+    let w = World::new();
+    let r = w.repo("api");
+    let mark = w.path().join("pid");
+    w.hook(
+        &r,
+        "stall",
+        &format!("echo $$ >{}; exec sleep 60", mark.display()),
+    );
+    let stall = r.join(".git/hooks/stall");
+    w.sh(&r, &["config", "core.fsmonitor", stall.to_str().unwrap()]);
+    w.config(CONFIG);
+    let (mut worker, rx) = worker(&w);
+    worker.perform(Effect::Recheck(Seen::new()));
+    wait_for_file(&mark);
+    drop(worker);
+    let sent: Vec<_> = rx.iter().collect(); // ends with the thread
+    assert!(matches!(
+        &sent[..],
+        [
+            Msg::Found(..),
+            Msg::Reread(_),
+            Msg::PassDone { config_error: None }
+        ]
+    ));
 }

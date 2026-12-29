@@ -226,6 +226,39 @@ pub fn tripwire(w: &World, repo: &Path) -> impl Fn() -> usize {
     }
 }
 
+/// A git that notes every start before it runs the real one, and a function that
+/// returns the starts since its last call.
+pub fn counting_git(world: &World) -> (Git, impl Fn() -> usize) {
+    scripted_git(world, "")
+}
+
+/// `counting_git` with a line of shell that runs before the real git.
+pub fn scripted_git(world: &World, line: &str) -> (Git, impl Fn() -> usize) {
+    let (git, commands) = listing_git(world, line);
+    (git, move || commands().len())
+}
+
+/// `scripted_git`, but the function returns the arguments of each start.
+pub fn listing_git(world: &World, line: &str) -> (Git, impl Fn() -> Vec<String>) {
+    let bin = world.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = world.path().join("starts");
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >>'{}'\n{line}\nPATH='{path}' exec git \"$@\"\n",
+        log.display()
+    );
+    executable(&bin.join("git"), &script);
+    let mut env = world.env();
+    env.push(("PATH".into(), format!("{}:{path}", bin.display()).into()));
+    let commands = move || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::remove_file(&log).ok();
+        text.lines().map(str::to_owned).collect()
+    };
+    (Git::with_env(env), commands)
+}
+
 /// Write an executable file.
 ///
 /// A shell writes it, not this process. Tests run in threads, and a git that
@@ -349,10 +382,15 @@ impl Term {
 
     /// Wait up to 10 seconds for text to be on the drawn screen, or panic with what is.
     pub fn wait_screen(&self, text: &str) {
+        self.wait_screen_for(text, TERM_WAIT);
+    }
+
+    /// `wait_screen` with another limit.
+    pub fn wait_screen_for(&self, text: &str, limit: Duration) {
         let started = Instant::now();
         while !self.screen().contents().contains(text) {
             assert!(
-                started.elapsed() < TERM_WAIT,
+                started.elapsed() < limit,
                 "no {text:?} on the screen:\n{}\nraw: {:?}",
                 self.screen().contents(),
                 self.raw()

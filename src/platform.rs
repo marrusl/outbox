@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::PoisonError;
 use std::thread;
+use std::time::Duration;
 
 use rustix::process::Pid;
+use rustix::time::{ClockId, clock_gettime};
 
 use crate::git::{STARTING, own_session};
 use crate::remote::PageUrl;
@@ -25,6 +27,12 @@ pub(crate) const GIT_LAUNCHER: Option<&str> = if cfg!(target_os = "macos") {
     None
 };
 
+/// The clock that counts time asleep, which `Instant` does on neither system.
+#[cfg(target_os = "macos")]
+const CLOCK: ClockId = ClockId::Monotonic;
+#[cfg(not(target_os = "macos"))]
+const CLOCK: ClockId = ClockId::Boottime;
+
 /// Where the config file is, under whichever folder holds it.
 const CONFIG_FILE: &str = "outbox/config.toml";
 
@@ -37,6 +45,12 @@ pub fn config_path(explicit: Option<&Path>, home: &Path, xdg: Option<&OsStr>) ->
         .filter(|folder| folder.is_absolute())
         .map_or_else(|| home.join(".config"), Path::to_owned)
         .join(CONFIG_FILE)
+}
+
+/// Time since the machine started, counting time asleep.
+pub fn clock() -> Duration {
+    // Neither part is ever negative. If one were, zero is as good as any time.
+    clock_gettime(CLOCK).try_into().unwrap_or_default()
 }
 
 /// The program that opens links here, with the page as its one argument.
@@ -86,7 +100,6 @@ fn launch(mut command: Command) -> Option<Pid> {
 mod tests {
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
     use crate::remote::RemoteAddr;
@@ -178,5 +191,14 @@ mod tests {
         assert_eq!(has_desktop(&vars("", "")), mac);
         assert!(has_desktop(&vars("", "x")));
         assert!(has_desktop(&vars("x", "")));
+    }
+
+    #[test]
+    fn the_clock_goes_on() {
+        let before = clock();
+        thread::sleep(Duration::from_millis(20));
+        let passed = clock() - before;
+        assert!(passed >= Duration::from_millis(20), "{passed:?}");
+        assert!(passed < Duration::from_secs(10), "{passed:?}");
     }
 }

@@ -8,6 +8,10 @@ It is at an early stage. The plain commands and the first-run setup work. On its
 own, `outbox` opens a full screen view that fetches, shows your repos and their
 commits, and pushes or pulls the ones you select. `?` lists its keys.
 
+Leave that view open, and it updates the status of your repos every few seconds
+from local data. That contacts no remote: only opening the view or pressing `r`,
+`p` or `P` does.
+
 ## Install
 
 You need git and Rust 1.88 or newer. On Fedora, install them first (fish is only

@@ -2,17 +2,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 use std::{io, thread};
 
 use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::cli::short_path;
 use crate::config::{Config, Source};
 use crate::discover::{Repo, discover};
-use crate::fetch::{fetch_all, read_all};
+use crate::fetch::{Seen, fetch_all, read_all, read_each};
 use crate::git::{Git, Stop};
 use crate::platform::open_page;
 use crate::push::PushPlan;
-use crate::status::{Block, RepoStatus};
+use crate::status::{Block, READ_LIMIT, RepoStatus};
 use crate::text::Clean;
 use crate::tui::app::{Effect, Msg};
 use crate::tui::view::Empty;
@@ -30,6 +31,8 @@ pub struct Worker {
     quit: Stop,
     /// Stops the last run that was started.
     run: Stop,
+    /// The limit for `Recheck`: `READ_LIMIT`, except in tests.
+    pub read_limit: Duration,
 }
 
 impl Worker {
@@ -42,6 +45,7 @@ impl Worker {
             tx,
             quit,
             run: Stop::default(),
+            read_limit: READ_LIMIT,
         }
     }
 
@@ -56,6 +60,15 @@ impl Worker {
                 // Without an answer the view would wait for this refresh for ever.
                 if let Err(error) = started {
                     send(&self.tx, Msg::LoadFailed(no_thread(&error)));
+                }
+            }
+            Effect::Recheck(seen) => {
+                let (git, source) = (self.git.clone(), self.source.clone());
+                let limit = self.read_limit;
+                let started = start(move || recheck(&git, &source, &seen, limit, &tx));
+                // Without an answer there would never be another pass.
+                if let Err(error) = started {
+                    send(&self.tx, pass_not_started(&error));
                 }
             }
             Effect::Prepare {
@@ -134,6 +147,32 @@ fn refresh(git: &Git, source: &Source, tx: &Sender<Msg>) {
     });
 }
 
+/// Find the repos and read those that no longer look as they did at `seen`, from
+/// local data only. Always ends with `PassDone`.
+fn recheck(git: &Git, source: &Source, seen: &Seen, limit: Duration, tx: &Sender<Msg>) {
+    let config = match source.load() {
+        Ok(config) => config,
+        Err(error) => {
+            let config_error = Some(Clean::new(&error.to_string()));
+            return send(tx, Msg::PassDone { config_error });
+        }
+    };
+    let repos = discover(&config);
+    let searched = where_searched(&config, source);
+    send(tx, Msg::Found(repos.clone(), searched));
+    read_each(git, &repos, seen, limit, &|status| {
+        send(tx, Msg::Reread(Box::new(status)));
+    });
+    send(tx, Msg::PassDone { config_error: None });
+}
+
+/// What `recheck` sends, when it could not be started.
+fn pass_not_started(error: &io::Error) -> Msg {
+    Msg::PassDone {
+        config_error: Some(no_thread(error)),
+    }
+}
+
 /// What to name if this config leads to no repos.
 fn where_searched(config: &Config, source: &Source) -> Empty {
     let short = |path: &Path| PathBuf::from(short_path(path, &source.home).as_str());
@@ -193,6 +232,11 @@ mod tests {
             plan.notes(),
             ["Skipping api: read failed", "Skipping web: read failed"]
         );
+        let line = "Could not start a thread: no room";
+        let pass = pass_not_started(&error);
+        assert!(
+            matches!(pass, Msg::PassDone { config_error: Some(text) } if text.as_str() == line)
+        );
         let (tx, rx) = mpsc::channel();
         not_started(repos, &error, &tx);
         drop(tx);
@@ -202,7 +246,6 @@ mod tests {
             match msg {
                 Msg::Batch(BatchEvent::Finished(report)) if done == 0 => {
                     assert_eq!(report.outcome, Outcome::NotStarted);
-                    let line = "Could not start a thread: no room";
                     assert_eq!(report.output, [Clean::new(line)]);
                     told.push(report.repo.path);
                 }

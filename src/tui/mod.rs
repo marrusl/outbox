@@ -2,6 +2,7 @@
 //! giving it back.
 
 pub mod app;
+pub mod refresh;
 pub mod view;
 pub mod worker;
 
@@ -27,6 +28,7 @@ use rustix::process::{Signal, getpid, kill_process};
 use crate::cli::{DONE, INTERRUPTED, discard_typed};
 use crate::config::Source;
 use crate::git::{Git, Stop, StopLevel};
+use crate::platform::clock;
 use app::{App, Effect, Msg};
 use view::{Theme, draw};
 use worker::Worker;
@@ -79,11 +81,13 @@ fn follow(
     let events = read_events()?;
     let mut app = App::new();
     worker.perform(Effect::Refresh);
-    let mut changed = true;
     let mut question = Question::default();
     loop {
+        // Before the results, which are noted with this time.
+        if let Some(code) = act(app.update(Msg::Tick(clock())), worker) {
+            return Ok(code);
+        }
         for result in results.try_iter() {
-            changed = true;
             if let Some(code) = act(app.update(result), worker) {
                 return Ok(code);
             }
@@ -95,14 +99,15 @@ fn follow(
             return Err(io::Error::other(format!("a thread {panic}")));
         }
         // Before the next key, so that a key always acts on what was shown.
-        if changed {
+        if app.take_changed() {
             display.draw(|frame| {
                 // The size that is drawn, which a resize event can lag behind.
                 let area = frame.area();
                 app.set_window(area.width, area.height);
                 draw(frame, &app, app.searched(), theme);
             })?;
-            changed = false;
+            // If the size was new, this drawing has it already.
+            app.take_changed();
             question.drawn(app.needs_arming(), Instant::now());
         }
         if question.needs_wake(Instant::now(), &events.reads, discard_typed)? {
@@ -110,13 +115,9 @@ fn follow(
         }
         match events.inputs.recv_timeout(KEY_WAIT) {
             Ok(input) => {
-                let dropped = app.needs_arming() && matches!(input.event, Ok(Event::Key(_)));
                 if let Some(code) = take(input, &mut app, worker, &mut question, discard_typed)? {
                     return Ok(code);
                 }
-                // A dropped key changed nothing. Without a drawing for each,
-                // this keeps up with input that never pauses.
-                changed |= !(dropped && app.needs_arming());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -559,8 +560,10 @@ mod tests {
             rig.take(1, SMALL);
             rig.take(1, NORMAL);
             assert!(!rig.yes(1), "{stage}");
-            // Nothing counts before the next drawing, and then all of the time.
+            // Nothing counts before the next drawing, which is due, and then all
+            // of the time.
             assert!(!rig.wakes_after(ARM_AFTER * 2), "{stage}");
+            assert!(rig.app.take_changed(), "{stage}");
             rig.draw();
             assert!(!rig.wakes_after(ARM_AFTER / 2), "{stage}");
             assert!(rig.wakes_after(ARM_AFTER / 2), "{stage}");
@@ -590,5 +593,23 @@ mod tests {
         }
         rig.take(1, NORMAL);
         assert!(rig.yes(1));
+    }
+
+    #[test]
+    fn waking_the_reader_draws_nothing_and_arming_draws_once() {
+        let mut rig = Rig::new();
+        rig.take(0, NORMAL);
+        rig.app.take_changed(); // the first size it is told
+        for second in 0..100 {
+            assert!(rig.wakes_after(ARM_AFTER));
+            // Woken for a read of an earlier round, with the timer going on.
+            rig.take(0, NORMAL);
+            let tick = Msg::Tick(Duration::from_secs(second));
+            assert_eq!(rig.app.update(tick), []);
+            assert!(!rig.app.take_changed() && rig.app.needs_arming());
+        }
+        rig.take(1, NORMAL);
+        assert!(rig.app.take_changed() && !rig.app.take_changed());
+        assert!(!rig.app.needs_arming());
     }
 }

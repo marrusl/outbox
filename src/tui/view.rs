@@ -141,7 +141,7 @@ impl Theme {
 
 /// What to name when there are no repos. The paths are shown as they are here,
 /// so with `~` for the home folder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Empty {
     /// The config file.
     pub config: PathBuf,

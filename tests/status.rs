@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use outbox::discover::Repo;
 use outbox::git::{Git, Stop};
 use outbox::remote::RemoteAddr;
-use outbox::status::{Block, RepoStatus, read, read_within};
+use outbox::status::{Block, RepoStatus, read, read_if_changed, read_within};
 use outbox::text::Clean;
-use support::{World, repo_at, tripwire};
+use support::{World, counting_git, repo_at, scripted_git, tripwire};
 
 /// Read a repo that may be pushed.
 fn see(w: &World, repo: &Path) -> RepoStatus {
@@ -780,4 +780,203 @@ fn a_file_named_like_a_commit_is_not_mistaken_for_it() {
     w.sh(&r, &["checkout", "-q", "--detach"]);
     let s = see(&w, &r);
     assert_eq!((counts(&s), s.state().as_str()), ((1, 0), "detached"));
+}
+
+#[test]
+fn a_repo_is_read_again_only_when_something_changed() {
+    type Change = fn(&World, &Path);
+    // In each repo: a tag on "one", then "two" and "three" to push.
+    let cases: &[(&str, Change)] = &[
+        ("commit", |w, r| {
+            w.commit(r, "four");
+        }),
+        ("amend", |w, r| {
+            w.sh(
+                r,
+                &["commit", "-q", "--amend", "--allow-empty", "-m", "other"],
+            );
+        }),
+        ("remote", |w, r| {
+            // another commit upstream, with the same counts
+            let side = w.sh(
+                r,
+                &["commit-tree", "-m", "side", "HEAD~3^{tree}", "-p", "HEAD~3"],
+            );
+            w.sh(r, &["update-ref", "refs/remotes/origin/main", &side]);
+        }),
+        ("tag", |w, r| {
+            w.sh(r, &["tag", "v2"]);
+        }),
+        ("movedtag", |w, r| {
+            w.sh(r, &["tag", "-f", "v1", "HEAD"]);
+        }),
+        ("switch", |w, r| {
+            w.sh(r, &["switch", "-qc", "x"]);
+        }),
+        ("file", |_, r| std::fs::write(r.join("new"), "").unwrap()),
+        ("merge", |w, r| {
+            std::fs::write(r.join(".git/MERGE_HEAD"), w.sh(r, &["rev-parse", "HEAD~1"])).unwrap()
+        }),
+        ("rebase", |_, r| {
+            std::fs::create_dir(r.join(".git/rebase-merge")).unwrap()
+        }),
+        ("pushurl", |w, r| {
+            w.sh(r, &["config", "remote.origin.pushurl", "/other"]);
+        }),
+        ("upstream", |w, r| {
+            w.sh(r, &["branch", "-q", "--unset-upstream"]);
+        }),
+        ("edit", |_, r| {
+            std::fs::write(r.join("base"), "other").unwrap()
+        }),
+        ("picking", |_, r| {
+            std::fs::write(r.join(".git/CHERRY_PICK_HEAD"), "x").unwrap()
+        }),
+        ("detach", |w, r| {
+            w.sh(r, &["checkout", "-q", "--detach"]);
+        }),
+    ];
+    let check = |name: &str, change: Change| {
+        let w = World::new();
+        let r = w.repo(name);
+        w.commit(&r, "base");
+        w.sh(&r, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        w.sh(&r, &["tag", "v1", "HEAD"]);
+        w.commit(&r, "two");
+        w.commit(&r, "three");
+        if name == "remote" {
+            // start with one commit to pull, so the counts stay 3 and 1
+            let side = w.sh(
+                &r,
+                &[
+                    "commit-tree",
+                    "-m",
+                    "first",
+                    "HEAD~3^{tree}",
+                    "-p",
+                    "HEAD~3",
+                ],
+            );
+            w.sh(&r, &["update-ref", "refs/remotes/origin/main", &side]);
+        }
+        let (git, starts) = counting_git(&w);
+        let repo = repo_at(&r);
+        let before = read(&w.git(), &repo);
+        assert_eq!(read_if_changed(&git, &repo, before.seen), None, "{name}");
+        assert_eq!(starts(), 2, "{name}");
+        change(&w, &r);
+        let after = read_if_changed(&git, &repo, before.seen).expect(name);
+        assert!(starts() > 2, "{name}");
+        assert_eq!(after, read(&w.git(), &repo), "{name}");
+        assert_ne!(after.seen, before.seen, "{name}");
+        if name == "remote" {
+            assert_eq!(counts(&after), counts(&before))
+        }
+    };
+    // Side by side, because each case starts git dozens of times.
+    std::thread::scope(|scope| {
+        for (name, change) in cases {
+            scope.spawn(|| check(name, *change));
+        }
+    });
+}
+
+#[test]
+fn a_new_rule_or_a_failed_read_is_never_skipped() {
+    let w = World::new();
+    let repo = repo_at(&w.repo("api"));
+    let seen = read(&w.git(), &repo).seen;
+    let ruled = Repo {
+        may_push: false,
+        ..repo.clone()
+    };
+    assert_eq!(
+        read_if_changed(&w.git(), &ruled, seen)
+            .unwrap()
+            .state()
+            .as_str(),
+        "pull only"
+    );
+    std::fs::remove_file(repo.path.join(".git/HEAD")).unwrap();
+    let broken = read_if_changed(&w.git(), &repo, seen).unwrap();
+    assert_eq!(
+        (broken.state().as_str(), broken.seen),
+        ("read failed", None)
+    );
+    assert!(read_if_changed(&w.git(), &repo, broken.seen).is_some());
+
+    // An input that cannot be read means a full read, not a failed one.
+    let repo = repo_at(&w.repo("web"));
+    std::fs::create_dir(repo.path.join(".git/config.worktree")).unwrap();
+    let whole = read_if_changed(&w.git(), &repo, None).unwrap();
+    assert_eq!((whole.push.is_ok(), whole.seen), (true, None));
+    assert!(read_if_changed(&w.git(), &repo, None).is_some());
+}
+
+#[test]
+fn a_cheap_check_that_is_cut_short_ends_the_read() {
+    let w = World::new();
+    let repo = repo_at(&w.repo("api"));
+    // Only the cheap check lists tags with `for-each-ref`.
+    let (git, starts) = scripted_git(
+        &w,
+        "case \"$*\" in *for-each-ref*refs/tags*) exec sleep 60;; esac",
+    );
+    let s = read_within(&git, &repo, Duration::from_secs(1));
+    assert_eq!(
+        (s.state().as_str(), s.seen, starts()),
+        ("read failed", None, 1)
+    );
+    assert_eq!(
+        s.push.unwrap_err().explain().last().unwrap().as_str(),
+        "Stopped: git took too long."
+    );
+
+    let quit = Stop::default();
+    let later = quit.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        later.now()
+    });
+    let s = read(&git.ending_with(&quit), &repo);
+    assert_eq!(
+        (s.state().as_str(), s.seen, starts()),
+        ("read failed", None, 1)
+    );
+}
+
+#[test]
+fn the_cheap_check_leaves_no_trace_in_the_repo() {
+    let w = World::new();
+    let r = w.repo("api");
+    // Newer than the index says but with the same content, which makes a plain
+    // `git status` write the index again.
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let file = std::fs::File::options().append(true).open(r.join("base"));
+    file.unwrap().set_modified(later).unwrap();
+    let state = || {
+        let entries = std::fs::read_dir(r.join(".git")).unwrap().flatten();
+        let entries = entries.map(|e| (e.file_name(), e.metadata().unwrap().modified().unwrap()));
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort();
+        (entries, std::fs::read(r.join(".git/index")).unwrap())
+    };
+    let (repo, before) = (repo_at(&r), state());
+    let seen = read(&w.git(), &repo).seen;
+    assert!(seen.is_some());
+    for _ in 0..3 {
+        assert_eq!(read_if_changed(&w.git(), &repo, seen), None);
+    }
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn an_agent_that_holds_the_index_does_not_disturb_the_check() {
+    let w = World::new();
+    let r = w.repo("api");
+    let seen = read(&w.git(), &repo_at(&r)).seen;
+    let lock = r.join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(read_if_changed(&w.git(), &repo_at(&r), seen), None);
+    assert!(lock.exists());
 }

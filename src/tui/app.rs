@@ -6,16 +6,19 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::batch::{BatchEvent, Job, Outcome, Report};
-use crate::cli::{in_total, sort, total};
+use crate::cli::{in_total, place, sort, total};
 use crate::discover::Repo;
+use crate::fetch::Seen;
 use crate::push::{PushPlan, REFRESH_TO_SEE, Shown};
 use crate::remote::PageUrl;
 use crate::status::{Block, Commit, RepoStatus, counted};
 use crate::text::Clean;
+use crate::tui::refresh::{OLD, RECHECK, RESORT, age};
 use crate::tui::view::{self, Empty, TextLine};
 
 /// `REFRESH_TO_SEE`, with the key that does it here.
@@ -132,6 +135,18 @@ enum Run {
     },
 }
 
+/// The local pass that keeps an open view up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// There is none.
+    Idle,
+    /// Its results are taken in.
+    Running,
+    /// Its results are ignored, because something newer overtook it. The next
+    /// one waits until this one has ended.
+    Discarded,
+}
+
 /// Something that happened.
 // Only a few exist at a time, so their size does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -158,6 +173,19 @@ pub enum Msg {
     Batch(BatchEvent),
     /// A run is over. Every job has been reported.
     BatchDone,
+    /// The time, from `clock`.
+    Tick(Duration),
+    /// Something may have changed on disk. Anyone may send it.
+    Recheck,
+    /// A pass began with these repos, found in these places.
+    Found(Vec<Repo>, Empty),
+    /// A repo that the pass found changed, read from local data.
+    Reread(Box<RepoStatus>),
+    /// A pass is over.
+    PassDone {
+        /// Why it could not even begin, if so.
+        config_error: Option<Clean>,
+    },
 }
 
 /// Something to do outside the state.
@@ -165,6 +193,9 @@ pub enum Msg {
 pub enum Effect {
     /// Find the repos, read them from local data, then fetch each one.
     Refresh,
+    /// Find the repos and read those that changed, from local data only.
+    /// `Msg::PassDone` ends it.
+    Recheck(Seen),
     /// Read these repos again and plan their push. `Msg::Planned` answers.
     Prepare {
         /// To be sent back with the answer.
@@ -196,6 +227,8 @@ pub struct Row {
     pub fetching: bool,
     /// How far it is in the current run, or how it ended in the last one.
     pub activity: Option<Activity>,
+    /// When its last good fetch ended. None if it had none since opening.
+    pub fetched_at: Option<Duration>,
 }
 
 impl Row {
@@ -206,11 +239,17 @@ impl Row {
             None => self.status.state(),
         }
     }
+
+    /// Whether it has a pull count that a fetch keeps up to date.
+    fn can_fetch(&self) -> bool {
+        self.status.fetch_from.is_some()
+    }
 }
 
 /// The state of the full screen view.
 pub struct App {
-    /// The repos in the order shown. Only `Loaded` changes the order.
+    /// The repos in the order shown. Only `Loaded` changes the order, and `Tick`
+    /// when the view is left alone.
     pub rows: Vec<Row>,
     /// The highlighted row. 0 if there are no rows.
     pub cursor: usize,
@@ -256,6 +295,19 @@ pub struct App {
     notice: Option<String>,
     /// Where the last `Loaded` looked for repos.
     searched: Option<Empty>,
+    /// The time of the last `Tick`.
+    now: Duration,
+    /// When the last key came, or the table was last sorted by `Loaded`.
+    last_key: Duration,
+    pass: Pass,
+    /// When the next pass is due.
+    next_pass: Duration,
+    /// Whether a pass is wanted sooner than that.
+    recheck_wanted: bool,
+    /// The age of the oldest pull count, once that is worth saying.
+    old: Option<String>,
+    /// Whether the screen may differ from what was drawn last.
+    changed: bool,
 }
 
 impl Default for App {
@@ -290,7 +342,19 @@ impl App {
             load_error: None,
             notice: None,
             searched: None,
+            now: Duration::ZERO,
+            last_key: Duration::ZERO,
+            pass: Pass::Idle,
+            next_pass: Duration::ZERO,
+            recheck_wanted: false,
+            old: None,
+            changed: true,
         }
+    }
+
+    /// Whether anything on the screen may have changed since the last call.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// Take in the size of the window, in columns and rows. The highlight is in
@@ -300,6 +364,8 @@ impl App {
     /// once it can be seen again.
     pub fn set_window(&mut self, columns: u16, rows: u16) {
         let output_columns = view::output_columns(self.window.0);
+        // Not for the same size again, which waking the key reader reports.
+        self.changed |= self.window != (columns, rows);
         self.window = (columns, rows);
         if view::output_columns(columns) != output_columns {
             self.wrap_output();
@@ -341,16 +407,28 @@ impl App {
             && let Overlay::Confirm { armed, .. } = &mut self.overlay
         {
             *armed = true;
+            self.changed = true;
         }
     }
 
     /// Take in what happened. Returns what to do about it, in order.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // A key that a new question drops changes nothing.
+        let dropping = matches!(msg, Msg::Key(_)) && self.needs_arming();
+        // These come all the time by themselves, and see to `changed` where they
+        // change something. Everything else is drawn, so that no new kind of
+        // message can leave a question that was never on the screen.
+        let from_the_timer = matches!(
+            msg,
+            Msg::Tick(_) | Msg::Recheck | Msg::Found(..) | Msg::Reread(_) | Msg::PassDone { .. }
+        );
+        let line = self.status_line();
         match msg {
             Msg::Key(key) if key.kind == KeyEventKind::Release => {}
             Msg::Key(key) => {
                 self.notice = None;
+                self.last_key = self.now;
                 effects.extend(self.key(key));
             }
             Msg::Loaded(statuses, searched) => {
@@ -360,13 +438,19 @@ impl App {
             Msg::LoadFailed(why) => {
                 self.loading = false;
                 self.load_error = Some(why);
+                self.next_pass = self.now.saturating_add(RECHECK);
             }
             Msg::Fetched(status) => {
-                let path = &status.repo.path;
+                // What the pass read may be from before the fetch.
+                self.overtake_pass();
                 // A repo that is gone by now has no row, and gets none.
-                if let Some(row) = self.rows.iter_mut().find(|r| r.status.repo.path == *path) {
-                    row.status = *status;
+                if let Some(at) = self.row_of(&status) {
+                    let row = &mut self.rows[at];
                     row.fetching = false;
+                    if status.fetch_failed.is_none() {
+                        row.fetched_at = Some(self.now);
+                    }
+                    self.replace(at, *status);
                 }
             }
             Msg::NotOpened(page) => {
@@ -376,13 +460,175 @@ impl App {
             Msg::Batch(BatchEvent::Started(path)) => self.started(&path),
             Msg::Batch(BatchEvent::Finished(report)) => self.finished(report),
             Msg::BatchDone => self.batch_done(),
+            Msg::Tick(now) => effects.extend(self.tick(now)),
+            Msg::Recheck => self.recheck_wanted = true,
+            // Late results of a pass that was overtaken change nothing.
+            Msg::Found(repos, searched) if self.pass == Pass::Running => {
+                self.found(&repos, searched);
+            }
+            Msg::Reread(status) if self.pass == Pass::Running => self.reread(*status),
+            Msg::Found(..) | Msg::Reread(_) => {}
+            Msg::PassDone { config_error } => self.pass_done(config_error),
         }
-        effects.extend(self.start_if_ready());
+        // The timer can never set off a push or a pull, not even one that waits.
+        if !from_the_timer {
+            effects.extend(self.start_if_ready());
+        }
         if !self.refreshing() && self.notice.as_deref() == Some(ALREADY_REFRESHING) {
             self.notice = None;
         }
         self.keep_in_view();
+        let dropped = dropping && self.needs_arming();
+        self.changed |= !(from_the_timer || dropped) || self.status_line() != line;
         effects
+    }
+
+    /// Whether the timer has to leave everything as it is.
+    fn paused(&self) -> bool {
+        self.loading || self.running() || self.overlay != Overlay::None
+    }
+
+    /// Take in the time, and start a pass if one is due. The only effect that
+    /// ever comes of the timer is `Recheck`.
+    fn tick(&mut self, now: Duration) -> Option<Effect> {
+        self.now = now;
+        // The clock never goes back. If it did, nothing may wait for hours.
+        self.last_key = self.last_key.min(now);
+        self.next_pass = self.next_pass.min(now.saturating_add(RECHECK));
+        let fetched = self.rows.iter().filter(|row| row.can_fetch());
+        let oldest = fetched.filter_map(|row| row.fetched_at).min();
+        let oldest = oldest.map(|at| now.saturating_sub(at));
+        self.old = oldest.filter(|&old| old >= OLD).map(age);
+        if self.paused() {
+            return None;
+        }
+        let rested = now.saturating_sub(self.last_key) >= RESORT;
+        if rested && !self.rows.iter().any(|row| row.selected) {
+            self.sort_rows();
+        }
+        let due = self.recheck_wanted || now >= self.next_pass;
+        if self.pass != Pass::Idle || !due {
+            return None;
+        }
+        self.recheck_wanted = false;
+        self.pass = Pass::Running;
+        // From the rows and not from the last pass, so that a change is found
+        // again if the pass that found it was thrown away.
+        let rows = self.rows.iter().map(|row| &row.status);
+        let seen = rows.filter_map(|status| Some((status.repo.path.clone(), status.seen?)));
+        Some(Effect::Recheck(seen.collect()))
+    }
+
+    /// Ignore what a pass under way still finds, and make up for it afterwards.
+    fn overtake_pass(&mut self) {
+        if self.pass == Pass::Running {
+            self.pass = Pass::Discarded;
+            self.recheck_wanted = true;
+        }
+    }
+
+    fn pass_done(&mut self, config_error: Option<Clean>) {
+        if self.pass == Pass::Running {
+            self.load_error = config_error;
+        }
+        if self.pass != Pass::Idle {
+            self.next_pass = self.now.saturating_add(RECHECK);
+        }
+        self.pass = Pass::Idle;
+    }
+
+    /// Remove the rows of repos that are gone.
+    fn found(&mut self, repos: &[Repo], searched: Empty) {
+        self.changed |= self.searched.as_ref() != Some(&searched);
+        self.searched = Some(searched);
+        let paths: HashSet<_> = repos.iter().map(|repo| &repo.path).collect();
+        let stays = |row: &Row| paths.contains(&row.status.repo.path);
+        if self.rows.iter().all(stays) {
+            return;
+        }
+        let place = |row: &Row| {
+            let left = self.rows.iter().filter(|row| stays(row));
+            let mut left = left.map(|row| &row.status.repo.path);
+            left.position(|path| *path == row.status.repo.path)
+        };
+        let (cursor, vanished) = self.follow(place);
+        self.cursor = cursor;
+        if let Some(label) = vanished {
+            self.close_vanished(&label);
+        }
+        if self.rows.iter().any(|row| row.selected && !stays(row)) {
+            // It says which repos are still selected.
+            self.run_line = None;
+        }
+        self.rows.retain(stays);
+        self.changed = true;
+    }
+
+    /// Take in a repo that changed on disk. A new one goes last.
+    fn reread(&mut self, mut status: RepoStatus) {
+        let Some(at) = self.row_of(&status) else {
+            self.rows.push(Row {
+                status,
+                selected: false,
+                fetching: false,
+                activity: None,
+                fetched_at: None,
+            });
+            self.changed = true;
+            return;
+        };
+        // A read does not fetch, so it cannot know whether the last fetch failed.
+        status
+            .fetch_failed
+            .clone_from(&self.rows[at].status.fetch_failed);
+        self.replace(at, status);
+    }
+
+    fn row_of(&self, status: &RepoStatus) -> Option<usize> {
+        let mut rows = self.rows.iter();
+        rows.position(|row| row.status.repo.path == status.repo.path)
+    }
+
+    /// Give a row another status. If its commits are open, the highlighted one
+    /// stays highlighted and on its line, as far as the ends of the list allow.
+    fn replace(&mut self, at: usize, status: RepoStatus) {
+        let ids = |app: &Self| -> Vec<_> {
+            let commits = app.commits().into_iter();
+            commits.map(|commit| commit.id.clone()).collect()
+        };
+        let before = ids(self);
+        self.changed |= !self.rows[at].status.shows_same(&status);
+        self.rows[at].status = status;
+        let after = ids(self);
+        // Also so for any row but the highlighted one.
+        if before == after {
+            return;
+        }
+        if self.screen == Screen::Repos {
+            self.commit_cursor = 0;
+            self.commit_top = 0;
+            return;
+        }
+        let highlighted = before.get(self.commit_cursor);
+        let moved_to = highlighted.and_then(|id| after.iter().position(|other| other == id));
+        // If it is gone, the place in the list stays the same.
+        if let Some(to) = moved_to {
+            self.commit_top = (self.commit_top + to).saturating_sub(self.commit_cursor);
+            self.commit_cursor = to;
+        }
+    }
+
+    /// Sort the table again. The highlight stays on its repo.
+    fn sort_rows(&mut self) {
+        if self.rows.is_sorted_by_key(|row| place(&row.status)) {
+            return;
+        }
+        let highlighted = self.current().map(|row| row.status.repo.path.clone());
+        self.rows.sort_by_cached_key(|row| place(&row.status));
+        let mut rows = self.rows.iter();
+        let at = rows.position(|row| Some(&row.status.repo.path) == highlighted.as_ref());
+        self.cursor = at.unwrap_or(0);
+        self.changed = true;
     }
 
     /// The highlighted row. None only if there are no rows.
@@ -417,8 +663,11 @@ impl App {
         if let Some(error) = &self.load_error {
             return error.to_string();
         }
+        if let Some(line) = &self.run_line {
+            return line.clone();
+        }
         if self.rows.iter().any(|row| row.selected) {
-            return self.selection_line();
+            return self.with_age(self.selection_line());
         }
         if self.loading {
             return "Looking for repos.".to_owned();
@@ -428,10 +677,23 @@ impl App {
             let all = self.rows.len();
             return format!("Fetching {} of {all}.", all - fetching);
         }
-        self.idle_line()
+        self.with_age(self.idle_line())
     }
 
-    /// What a push or pull is doing, or came to. None if there is nothing to say.
+    /// Add how old the pull counts are, once that is worth saying.
+    fn with_age(&self, line: String) -> String {
+        let Some(old) = &self.old else {
+            return line;
+        };
+        let note = format!("Pull counts are up to {old} old, r updates them.");
+        if line.is_empty() {
+            note
+        } else {
+            format!("{line} {note}")
+        }
+    }
+
+    /// What a push or pull is doing. None if there is none under way.
     fn progress_line(&self) -> Option<String> {
         if let Overlay::Preparing { asked, .. } = self.overlay {
             let line = if asked {
@@ -442,7 +704,7 @@ impl App {
             return Some(line.to_owned());
         }
         let (verb, jobs, current, stops) = match &self.run {
-            Run::None => return self.run_line.clone(),
+            Run::None => return None,
             Run::Fetching => {
                 let line = "Waiting for the fetch to end. Ctrl+C cancels the pull.";
                 return Some(line.to_owned());
@@ -507,20 +769,39 @@ impl App {
         }
         let statuses = || self.rows.iter().map(|row| &row.status);
         let nothing_to_push = statuses().all(|s| !is_unread(s) && s.push_count().unwrap_or(0) == 0);
-        let missing = statuses().filter(|s| s.fetch_failed.is_some()).count();
-        if nothing_to_push && missing > 0 {
+        if !nothing_to_push {
+            return self.failed_fetches().unwrap_or_default();
+        }
+        // Not counted among the failed ones as well.
+        let is_missing = |row: &&Row| row.can_fetch() && row.fetched_at.is_none();
+        let missing = self.rows.iter().filter(is_missing).count();
+        let failed = self.failed_among(|row| !is_missing(&row));
+        if missing == 0 && failed.is_none() && statuses().all(|s| s.to_pull.is_empty()) {
+            let all = match self.old {
+                None => "Everything is pushed and up to date.",
+                Some(_) => "Everything is pushed.",
+            };
+            return all.to_owned();
+        }
+        let mut line = "Nothing to push.".to_owned();
+        if missing > 0 {
             let repos = counted(missing, "repo");
-            return format!("Nothing to push. Pull counts are missing for {repos}.");
+            line += &format!(" Pull counts are missing for {repos}.");
         }
-        if nothing_to_push && statuses().all(|s| s.to_pull.is_empty()) {
-            return "Everything is pushed and up to date.".to_owned();
+        if let Some(failed) = failed {
+            line += &format!(" {failed}");
         }
-        self.failed_fetches().unwrap_or_default()
+        line
     }
 
     /// "1 fetch failed.", or None if none did.
     fn failed_fetches(&self) -> Option<String> {
-        let failed = |row: &&Row| row.status.fetch_failed.is_some();
+        self.failed_among(|_| true)
+    }
+
+    /// `failed_fetches` for some of the rows.
+    fn failed_among(&self, counts: impl Fn(&Row) -> bool) -> Option<String> {
+        let failed = |row: &&Row| row.status.fetch_failed.is_some() && counts(row);
         match self.rows.iter().filter(failed).count() {
             0 => None,
             1 => Some("1 fetch failed.".to_owned()),
@@ -532,38 +813,58 @@ impl App {
     fn loaded(&mut self, mut statuses: Vec<RepoStatus>) {
         self.loading = false;
         self.load_error = None;
+        self.next_pass = self.now.saturating_add(RECHECK);
+        self.last_key = self.now;
         sort(&mut statuses);
         let place = |row: &Row| {
             let path = &row.status.repo.path;
             statuses.iter().position(|s| s.repo.path == *path)
         };
-        let vanished = self.current().filter(|row| place(row).is_none());
-        if let Some(label) = vanished.map(|row| row.status.repo.label.clone()) {
-            self.commit_cursor = 0;
-            self.commit_top = 0;
-            if self.screen == Screen::Commits {
-                self.screen = Screen::Repos;
-                self.notice = Some(format!("{label} is no longer in the list."));
-            }
+        let (cursor, vanished) = self.follow(place);
+        self.cursor = cursor;
+        if let Some(label) = vanished {
+            self.close_vanished(&label);
         }
-        // After a vanished row the next one that is left, or else the one before.
-        let (before, after) = self.rows.split_at(self.cursor);
-        let mut candidates = after.iter().chain(before.iter().rev());
-        self.cursor = candidates.find_map(place).unwrap_or(0);
 
         let before = self.rows.drain(..);
-        let before = before.map(|row| (row.status.repo.path, (row.selected, row.activity)));
+        let before = before.map(|row| {
+            let kept = (row.selected, row.activity, row.fetched_at);
+            (row.status.repo.path, kept)
+        });
         let mut before: HashMap<_, _> = before.collect();
         let rows = statuses.into_iter().map(|status| {
-            let (selected, activity) = before.remove(&status.repo.path).unwrap_or_default();
+            let kept = before.remove(&status.repo.path).unwrap_or_default();
+            let (selected, activity, fetched_at) = kept;
             Row {
                 selected,
                 fetching: true,
                 activity,
+                fetched_at,
                 status,
             }
         });
         self.rows = rows.collect();
+    }
+
+    /// Where the highlight goes when only the rows that have a `place` are left,
+    /// and the name of its repo if that has none.
+    fn follow(&self, place: impl Fn(&Row) -> Option<usize>) -> (usize, Option<Clean>) {
+        let vanished = self.current().filter(|row| place(row).is_none());
+        let vanished = vanished.map(|row| row.status.repo.label.clone());
+        // After a vanished row the next one that is left, or else the one before.
+        let (before, after) = self.rows.split_at(self.cursor);
+        let mut candidates = after.iter().chain(before.iter().rev());
+        (candidates.find_map(place).unwrap_or(0), vanished)
+    }
+
+    /// Leave the commits of a repo that is no longer in the list.
+    fn close_vanished(&mut self, label: &Clean) {
+        self.commit_cursor = 0;
+        self.commit_top = 0;
+        if self.screen == Screen::Commits {
+            self.screen = Screen::Repos;
+            self.notice = Some(format!("{label} is no longer in the list."));
+        }
     }
 
     /// The repos that `p` and `P` are for: the selected ones, or else the
@@ -596,6 +897,7 @@ impl App {
             shown: rows.map(|s| (s.repo.path.clone(), listed(s))).collect(),
             asked: false,
         };
+        self.overtake_pass();
     }
 
     /// Begin a pull. `start_if_ready` goes on with it.
@@ -608,6 +910,7 @@ impl App {
             let is_target = targets.contains(&row.status.repo.path);
             row.activity = is_target.then_some(Activity::Waiting);
         }
+        self.overtake_pass();
         self.run_line = None;
         self.run = Run::Fetching;
     }
@@ -745,6 +1048,13 @@ impl App {
         if let Some(row) = row {
             row.activity = Some(Activity::Finished(report.outcome));
             row.selected = !report.outcome.is_done();
+            // The fetch of these worked, even if the merge was refused.
+            if matches!(
+                report.outcome,
+                Outcome::Pulled(_) | Outcome::UpToDate | Outcome::PullFailed
+            ) {
+                row.fetched_at = Some(self.now);
+            }
             if let Some(mut after) = report.after.take() {
                 // That read did not fetch, so it cannot know whether the last
                 // fetch failed.
@@ -961,6 +1271,7 @@ impl App {
                 self.notice = Some(ALREADY_REFRESHING.to_owned());
             }
             KeyCode::Char('r') => {
+                self.overtake_pass();
                 self.loading = true;
                 self.clear_activities();
                 return Some(Effect::Refresh);
@@ -1297,7 +1608,7 @@ pub(super) mod tests {
     fn the_status_line_claims_no_more_than_is_known() {
         let unread = || sample_blocked("bad", 0, Block::ReadFailed(vec![]));
         let cases = [
-            (vec![sample("a", 0, 2)], ""),
+            (vec![sample("a", 0, 2)], "Nothing to push."),
             (vec![sample("a", 1, 0)], ""),
             (vec![sample("a", 0, 0), unread()], ""),
             (vec![sample_blocked("a", 0, Block::NotFound)], ""),
@@ -2134,5 +2445,645 @@ pub(super) mod tests {
         let lines = output_text(&a).join(" ");
         assert!(lines.contains("Press r to see them."), "{lines}");
         assert!(!lines.contains("Refresh to see"), "{lines}");
+    }
+
+    /// The time is now this many seconds. Returns every effect.
+    fn tick(app: &mut App, seconds: u64) -> Vec<Effect> {
+        app.update(Msg::Tick(Duration::from_secs(seconds)))
+    }
+
+    /// A whole pass that begins at this second and finds these repos.
+    fn pass(app: &mut App, at: u64, statuses: &[RepoStatus]) {
+        assert_eq!(app.update(Msg::Recheck), []);
+        assert!(matches!(tick(app, at)[..], [Effect::Recheck(_)]), "{at}");
+        let repos = statuses.iter().map(|status| status.repo.clone());
+        app.update(Msg::Found(repos.collect(), Empty::default()));
+        for status in statuses {
+            app.update(Msg::Reread(Box::new(status.clone())));
+        }
+        assert_eq!(app.update(Msg::PassDone { config_error: None }), []);
+    }
+
+    /// `app` after a first pass at 0 seconds.
+    fn watching(statuses: &[RepoStatus]) -> App {
+        let mut app = app(statuses);
+        pass(&mut app, 0, statuses);
+        app
+    }
+
+    #[test]
+    fn one_pass_at_a_time_and_one_after_a_long_gap() {
+        let mut a = watching(&[sample("a", 1, 0)]);
+        assert_eq!(tick(&mut a, 9), []);
+        assert!(matches!(tick(&mut a, 10)[..], [Effect::Recheck(_)]));
+        assert_eq!(tick(&mut a, 60), []); // still running, and nothing piles up
+        a.update(Msg::Recheck); // anyone may ask; it waits its turn
+        a.update(Msg::PassDone { config_error: None });
+        assert!(matches!(tick(&mut a, 60)[..], [Effect::Recheck(_)]));
+        // A slow pass, nobody asking, and then eight hours asleep: ten seconds of rest after each.
+        for end in [65, 8 * 3600] {
+            for second in end - 3..=end {
+                assert_eq!(tick(&mut a, second), [])
+            }
+            a.update(Msg::PassDone { config_error: None });
+            for second in end..end + 10 {
+                assert_eq!(tick(&mut a, second), [], "{second}")
+            }
+            let next = if end == 65 { 8 * 3600 - 5 } else { end + 10 };
+            assert!(matches!(tick(&mut a, next)[..], [Effect::Recheck(_)]));
+        }
+    }
+
+    #[test]
+    fn pauses_for_a_push_and_a_run_then_catches_up_once() {
+        let mut a = watching(&[sample("a", 1, 1), sample("b", 0, 1)]);
+        let Some(Effect::Prepare { ticket, .. }) = press(&mut a, "P").pop() else {
+            panic!()
+        };
+        assert_eq!(tick(&mut a, 1000), []);
+        a.update(Msg::Planned {
+            ticket,
+            plan: PushPlan::new(&[sample("a", 1, 0)], None),
+        });
+        a.arm();
+        assert_eq!(tick(&mut a, 2000), []);
+        press(&mut a, "y");
+        assert_eq!(tick(&mut a, 3000), []);
+        finish(&mut a, "a", Outcome::Pushed(1), 0);
+        a.update(Msg::BatchDone);
+        assert!(matches!(tick(&mut a, 3001)[..], [Effect::Recheck(_)]));
+        assert_eq!(tick(&mut a, 3002), []);
+    }
+
+    #[test]
+    fn an_overtaken_pass_is_thrown_away_and_made_up_for_once() {
+        let late = |a: &mut App| {
+            // changes nothing, and no other pass overlaps it
+            a.update(Msg::Found(vec![], Empty::default()));
+            a.update(Msg::Reread(Box::new(sample("a", 9, 0))));
+            assert_eq!(tick(a, 12), []);
+            (
+                a.rows.len(),
+                a.rows
+                    .iter()
+                    .find(|r| r.status.repo.label.as_str() == "a")
+                    .unwrap()
+                    .status
+                    .unpushed
+                    .len(),
+            )
+        };
+        let new = sample("a", 3, 1); // what the fetch, `r` or the run found
+        for how in ["cancel", "push", "pull", "r", "fetch"] {
+            let mut a = watching(&[sample("a", 2, 1), sample("b", 0, 0)]);
+            assert!(matches!(tick(&mut a, 10)[..], [Effect::Recheck(_)]));
+            match how {
+                "cancel" => {
+                    press(&mut a, "P");
+                    assert_eq!(late(&mut a), (2, 2));
+                    press(&mut a, "Esc");
+                }
+                "push" => {
+                    let Some(Effect::Prepare { ticket, .. }) = press(&mut a, "P").pop() else {
+                        panic!()
+                    };
+                    a.update(Msg::Planned {
+                        ticket,
+                        plan: PushPlan::new(&[sample("a", 2, 0)], None),
+                    });
+                    assert_eq!(late(&mut a), (2, 2));
+                    assert!(
+                        matches!(&a.overlay, Overlay::Confirm { plan, .. } if plan.question() == "Push 2 commits from 1 repo?")
+                    );
+                    a.arm();
+                    assert_eq!(names(&press(&mut a, "y")), ["a"]);
+                    assert_eq!(late(&mut a), (2, 2));
+                    finish(&mut a, "a", Outcome::Pushed(2), 3);
+                    assert_eq!(
+                        (late(&mut a), state(&a, "a").as_str()),
+                        ((2, 3), "pushed 2")
+                    );
+                    a.update(Msg::BatchDone);
+                }
+                "pull" => {
+                    press(&mut a, "p");
+                    finish(&mut a, "a", Outcome::Pulled(1), 3);
+                    a.update(Msg::BatchDone);
+                }
+                "r" => {
+                    press(&mut a, "r");
+                    assert_eq!(late(&mut a), (2, 2));
+                    a.update(Msg::Loaded(
+                        vec![new.clone(), sample("b", 0, 0)],
+                        Empty::default(),
+                    ));
+                }
+                _ => {
+                    a.update(Msg::Fetched(Box::new(new.clone())));
+                }
+            }
+            assert_eq!(
+                late(&mut a),
+                (2, if how == "cancel" { 2 } else { 3 }),
+                "{how}"
+            );
+            a.update(Msg::PassDone { config_error: None });
+            assert!(
+                matches!(tick(&mut a, 13)[..], [Effect::Recheck(_)]),
+                "{how}"
+            ); // before the usual ten seconds
+            a.update(Msg::PassDone { config_error: None });
+            assert_eq!(tick(&mut a, 22), [], "{how}");
+        }
+    }
+
+    #[test]
+    fn the_table_re_sorts_only_when_left_alone() {
+        let mut a = watching(&[sample("a", 2, 0), sample("b", 1, 0)]);
+        pass(
+            &mut a,
+            40,
+            &[sample("a", 2, 0), sample("b", 9, 0), sample("new", 5, 0)],
+        );
+        assert_eq!(order(&a), ["a", "b", "new"]); // counts change in place, new repos go last
+        press(&mut a, "Down Space");
+        pass(
+            &mut a,
+            500,
+            &[sample("a", 2, 0), sample("b", 8, 3), sample("new", 5, 0)],
+        );
+        assert_eq!(
+            (order(&a), label(&a), selected(&a)),
+            (vec!["a", "b", "new"], "b", vec!["b"])
+        );
+        press(&mut a, "Space");
+        tick(&mut a, 529);
+        assert_eq!(order(&a), ["a", "b", "new"]);
+        tick(&mut a, 530);
+        assert_eq!((order(&a), label(&a)), (vec!["b", "new", "a"], "b"));
+    }
+
+    #[test]
+    fn an_open_commit_list_does_not_move() {
+        let newer = sample("a", 20, 0);
+        let mut older = newer.clone();
+        older.unpushed.drain(..2);
+        let mut a = watching(&[older.clone(), sample("b", 0, 0)]);
+        press(&mut a, "Enter PgDn PgDn Up Up");
+        let (id, line) = (
+            a.commits()[a.commit_cursor].id.clone(),
+            a.commit_cursor - a.commit_top,
+        );
+        pass(&mut a, 40, &[newer.clone(), sample("b", 0, 0)]);
+        assert_eq!(
+            (
+                &a.commits()[a.commit_cursor].id,
+                a.commit_cursor - a.commit_top
+            ),
+            (&id, line)
+        );
+        let mut amended = newer.clone();
+        amended.unpushed.truncate(3); // the highlighted commit is gone
+        pass(&mut a, 60, &[amended, sample("b", 0, 0)]);
+        assert_eq!(
+            (a.screen, a.commit_cursor, a.commit_top),
+            (Screen::Commits, 2, 0)
+        );
+        let mut bare = sample("a", 0, 0);
+        bare.recent.clear(); // nothing left to list
+        pass(&mut a, 70, &[bare, sample("b", 0, 0)]);
+        assert_eq!(
+            (a.screen, a.commit_cursor, a.commit_top),
+            (Screen::Commits, 0, 0)
+        );
+        pass(&mut a, 80, &[sample("b", 0, 0)]);
+        assert_eq!(
+            (a.screen, label(&a), a.status_line().as_str()),
+            (Screen::Repos, "b", "a is no longer in the list.")
+        );
+
+        // With the table in front, the list starts at the newest commit.
+        let mut a = watching(&[older]);
+        pass(&mut a, 40, std::slice::from_ref(&newer));
+        assert_eq!(a.commits()[a.commit_cursor].id, newer.unpushed[0].id);
+    }
+
+    #[test]
+    fn the_output_of_a_run_survives_a_pass() {
+        let mut a = watching(&[sample("a", 0, 2), sample("b", 0, 0)]);
+        press(&mut a, "p");
+        let lines: Vec<_> = (0..40).map(|n| Clean::new(&format!("line {n}"))).collect();
+        let after = Some(sample("a", 0, 0));
+        a.update(Msg::Batch(BatchEvent::Finished(Report {
+            repo: sample("a", 0, 0).repo,
+            outcome: Outcome::Pulled(2),
+            output: lines.clone(),
+            after,
+        })));
+        a.update(Msg::BatchDone);
+        a.output_scroll = 4;
+        pass(&mut a, 40, &[sample("a", 1, 0), sample("b", 1, 0)]);
+        assert_eq!(
+            (
+                a.output_open,
+                a.output_scroll,
+                &a.output[0].output,
+                state(&a, "a").as_str()
+            ),
+            (true, 4, &lines, "pulled 2")
+        );
+    }
+
+    #[test]
+    fn nothing_automatic_fetches_pulls_or_pushes() {
+        let mut late = sample("c", 0, 2);
+        late.fetch_failed = Some(vec![]);
+        let all = [sample("a", 3, 0), sample("b", 0, 2), late];
+        let mut idle = watching(&all);
+        press(&mut idle, "a"); // everything selected
+        let mut after_a_run = watching(&all);
+        press(&mut after_a_run, "a p");
+        finish(&mut after_a_run, "b", Outcome::PullFailed, 1);
+        after_a_run.update(Msg::BatchDone);
+        for mut a in [idle, after_a_run] {
+            for second in 10..90_000 {
+                let mut effects = tick(&mut a, second);
+                if second % 7 == 0 {
+                    effects.extend(a.update(Msg::Found(
+                        all.iter().map(|s| s.repo.clone()).collect(),
+                        Empty::default(),
+                    )));
+                    for s in &all {
+                        effects.extend(a.update(Msg::Reread(Box::new(s.clone()))));
+                        effects.extend(a.update(Msg::Fetched(Box::new(s.clone()))));
+                    }
+                    effects.extend(a.update(Msg::PassDone { config_error: None }));
+                    effects.extend(a.update(Msg::Recheck));
+                }
+                assert!(
+                    effects.iter().all(|e| matches!(e, Effect::Recheck(_))),
+                    "{effects:?}"
+                );
+            }
+            assert!(matches!(a.overlay, Overlay::None) && !a.running());
+        }
+    }
+
+    #[test]
+    fn old_pull_counts_say_so() {
+        const OLD_BY: [(u64, &str); 4] = [
+            (599, "Everything is pushed and up to date."),
+            (
+                600,
+                "Everything is pushed. Pull counts are up to 10 min old, r updates them.",
+            ),
+            (
+                25 * 60,
+                "Everything is pushed. Pull counts are up to 25 min old, r updates them.",
+            ),
+            (
+                3 * 3600,
+                "Everything is pushed. Pull counts are up to 3 h old, r updates them.",
+            ),
+        ];
+        let mut a = watching(&[sample("a", 0, 0), sample("b", 0, 0)]);
+        for (at, line) in OLD_BY {
+            tick(&mut a, at);
+            assert_eq!(a.status_line(), line);
+        }
+        let mut failed = sample("a", 0, 0);
+        failed.fetch_failed = Some(vec![]);
+        let refresh = |a: &mut App, at, first: &RepoStatus| {
+            tick(a, at);
+            press(a, "r");
+            a.update(Msg::Loaded(
+                vec![sample("a", 0, 0), sample("b", 0, 0)],
+                Empty::default(),
+            ));
+            a.update(Msg::Fetched(Box::new(first.clone())));
+            a.update(Msg::Fetched(Box::new(sample("b", 0, 0))));
+            tick(a, at);
+        };
+        refresh(&mut a, 20_000, &sample("a", 0, 0));
+        assert_eq!(a.status_line(), "Everything is pushed and up to date.");
+        refresh(&mut a, 20_300, &failed); // `a` keeps the time of its last good fetch
+        assert_eq!(a.status_line(), "Nothing to push. 1 fetch failed.");
+        tick(&mut a, 20_600);
+        assert_eq!(
+            a.status_line(),
+            "Nothing to push. 1 fetch failed. Pull counts are up to 10 min old, r updates them."
+        );
+
+        // A pull whose fetch worked counts, even if the merge was refused.
+        for (outcome, line) in [
+            (Outcome::Pulled(1), "Everything is pushed and up to date."),
+            (Outcome::PullFailed, "Everything is pushed and up to date."),
+            (
+                Outcome::FetchFailed,
+                "Nothing to push. 1 fetch failed. Pull counts are up to 11 min old, r updates them.",
+            ),
+        ] {
+            let mut a = watching(&[sample("a", 0, 0)]);
+            tick(&mut a, 660);
+            press(&mut a, "p");
+            finish(&mut a, "a", outcome, 0);
+            a.update(Msg::BatchDone);
+            press(&mut a, "Esc Esc");
+            tick(&mut a, 661);
+            assert_eq!(a.status_line(), line, "{outcome:?}");
+        }
+
+        let mut a = watching(&[sample("a", 0, 0)]);
+        pass(&mut a, 20, &[sample("a", 0, 0), sample("new", 0, 0)]);
+        assert_eq!(
+            a.status_line(),
+            "Nothing to push. Pull counts are missing for 1 repo."
+        );
+        let a = app(&[sample("a", 0, 3)]);
+        assert_eq!(a.status_line(), "Nothing to push.");
+    }
+
+    #[test]
+    fn an_idle_window_is_not_redrawn() {
+        let same = [sample("a", 1, 0), sample("b", 0, 0)];
+        let mut a = watching(&same);
+        tick(&mut a, 31);
+        a.take_changed();
+        for second in 32..299 {
+            tick(&mut a, second);
+            a.update(Msg::Found(
+                same.iter().map(|s| s.repo.clone()).collect(),
+                Empty::default(),
+            ));
+            same.iter().for_each(|s| {
+                a.update(Msg::Reread(Box::new(s.clone())));
+            });
+            a.update(Msg::PassDone { config_error: None });
+            assert!(!a.take_changed(), "{second}");
+        }
+        let packed = RepoStatus {
+            seen: Some(7),
+            ..same[0].clone()
+        }; // the check differs, the screen does not
+        pass(&mut a, 330, &[packed, same[1].clone()]);
+        assert!(!a.take_changed());
+        assert_eq!(a.rows[0].status.seen, Some(7));
+        pass(&mut a, 350, &[sample("a", 2, 0), sample("b", 0, 0)]);
+        assert!(a.take_changed());
+        for (second, redrawn) in [(599, false), (600, true), (659, false), (660, true)] {
+            // the age appears, then grows
+            tick(&mut a, second);
+            assert_eq!(a.take_changed(), redrawn, "{second}");
+        }
+    }
+
+    #[test]
+    fn a_failed_fetch_or_a_missing_repo_does_not_draw_an_idle_window_again() {
+        // Neither is ever skipped by the cheap check.
+        let same = [fetch_failed("a"), sample_blocked("b", 0, Block::NotFound)];
+        let mut a = watching(&same);
+        pass(&mut a, 31, &same);
+        a.take_changed();
+        for at in (50..200).step_by(20) {
+            let read = same.clone().map(|status| RepoStatus {
+                fetch_failed: None, // a read cannot know
+                ..status
+            });
+            pass(&mut a, at, &read);
+            assert!(!a.take_changed(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_broken_config_keeps_the_table_and_says_so() {
+        let mut a = watching(&[sample("a", 1, 0)]);
+        tick(&mut a, 10);
+        a.update(Msg::PassDone {
+            config_error: Some(Clean::new("c.toml line 2: x")),
+        });
+        press(&mut a, "j");
+        assert_eq!(
+            (a.rows.len(), a.status_line().as_str()),
+            (1, "c.toml line 2: x")
+        );
+        pass(&mut a, 30, &[sample("a", 1, 0)]);
+        assert_ne!(a.status_line(), "c.toml line 2: x");
+    }
+
+    #[test]
+    fn a_pass_compares_with_what_the_table_shows() {
+        let status = |seen| RepoStatus {
+            seen: Some(seen),
+            ..sample("a", 1, 0)
+        };
+        let asked = |effects: &[Effect]| match effects {
+            [Effect::Recheck(seen)] => seen.values().copied().collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let mut a = watching(&[status(1)]);
+        assert_eq!(asked(&tick(&mut a, 10)), [1]);
+        press(&mut a, "P Esc"); // throws the pass away, with the change it found
+        a.update(Msg::Reread(Box::new(status(2))));
+        a.update(Msg::PassDone { config_error: None });
+        assert_eq!(asked(&tick(&mut a, 20)), [1]); // so the next pass finds it again
+        a.update(Msg::Reread(Box::new(status(2))));
+        a.update(Msg::PassDone { config_error: None });
+        assert_eq!(asked(&tick(&mut a, 30)), [2]);
+    }
+
+    #[test]
+    fn help_does_not_stop_the_refreshing() {
+        let mut a = watching(&[sample("a", 1, 0)]);
+        press(&mut a, "?");
+        assert!(matches!(tick(&mut a, 300)[..], [Effect::Recheck(_)]));
+        a.update(Msg::Reread(Box::new(sample("a", 2, 0))));
+        assert_eq!((a.help, a.rows[0].status.unpushed.len()), (true, 2));
+    }
+
+    #[test]
+    fn a_clock_that_jumps_neither_panics_nor_stops_the_passes() {
+        let mut a = watching(&[sample("a", 1, 0)]);
+        assert!(matches!(tick(&mut a, 50_000)[..], [Effect::Recheck(_)]));
+        a.update(Msg::PassDone { config_error: None });
+        // Back to before anything happened: ten seconds from there.
+        assert_eq!(tick(&mut a, 5), []);
+        assert_eq!(tick(&mut a, 14), []);
+        assert!(matches!(tick(&mut a, 15)[..], [Effect::Recheck(_)]));
+        assert_eq!(a.update(Msg::Tick(Duration::MAX)), []);
+        a.update(Msg::PassDone { config_error: None });
+        a.update(Msg::Tick(Duration::MAX));
+        press(&mut a, "j");
+        assert_eq!(tick(&mut a, 0), []);
+    }
+
+    #[test]
+    fn a_pass_cannot_take_the_target_of_a_push_or_pull_away() {
+        let both = [sample("a", 1, 1), sample("b", 0, 0)];
+        let gone = |a: &mut App| {
+            a.update(Msg::Found(vec![both[1].repo.clone()], Empty::default()));
+            a.update(Msg::PassDone { config_error: None });
+        };
+        // While `a` still waits for its fetch.
+        for key in ["P", "p"] {
+            let mut a = App::new();
+            a.update(Msg::Loaded(both.to_vec(), Empty::default()));
+            assert!(matches!(tick(&mut a, 10)[..], [Effect::Recheck(_)]));
+            assert_eq!(press(&mut a, key), []);
+            gone(&mut a);
+            assert_eq!(tick(&mut a, 30), []);
+            assert_eq!(order(&a), ["a", "b"]);
+            let effects = a.update(Msg::Fetched(Box::new(both[0].clone())));
+            if key == "P" {
+                planned(&mut a, &effects, &both);
+                assert!(is_open(&a));
+                press(&mut a, "Esc");
+            } else {
+                assert_eq!(names(&effects), ["a"]);
+                finish(&mut a, "a", Outcome::Pulled(1), 1);
+                a.update(Msg::BatchDone);
+            }
+            // Nothing is left waiting, and now the repo does go.
+            pass(&mut a, 40, &both[1..]);
+            assert_eq!(
+                (order(&a), a.running(), is_open(&a)),
+                (vec!["b"], false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_changes_neither_an_open_question_nor_a_run() {
+        let mut a = confirming();
+        tick(&mut a, 100);
+        let late = |a: &mut App| {
+            let before = held(a);
+            assert_eq!(a.update(Msg::Recheck), []);
+            a.update(Msg::Found(vec![], Empty::default()));
+            a.update(Msg::Reread(Box::new(sample("a", 9, 0))));
+            a.update(Msg::PassDone {
+                config_error: Some(Clean::new("late")),
+            });
+            assert_eq!(tick(a, 200), []);
+            assert_eq!(held(a), before);
+            assert_eq!(
+                (order(a), row(a, "a").status.unpushed.len()),
+                (vec!["a", "b", "d"], 2)
+            );
+        };
+        late(&mut a);
+        assert!(!a.needs_arming());
+        let jobs = PushPlan::new(&three(), None).confirm();
+        let jobs = jobs.into_iter().map(Job::Push).collect();
+        assert_eq!(press(&mut a, "y"), [Effect::Run(jobs)]);
+        late(&mut a);
+        assert_eq!(a.status_line(), "Pushing 2 repos.");
+    }
+
+    #[test]
+    fn a_reread_row_keeps_what_the_read_cannot_know() {
+        let mut a = watching(&[fetch_failed("a"), sample("b", 1, 0)]);
+        press(&mut a, "G Space"); // `a`, which is below `b`
+        let mut ruled = sample_blocked("a", 2, Block::PullOnly);
+        ruled.repo.label = Clean::new("one/a");
+        pass(&mut a, 20, &[ruled, sample("b", 1, 0)]);
+        assert_eq!((label(&a), selected(&a)), ("one/a", vec!["one/a"]));
+        let kept = row(&a, "one/a");
+        assert!(kept.status.fetch_failed.is_some() && !kept.status.repo.may_push);
+        // What a run came to stays too, and is no longer claimed for a repo that is gone.
+        let mut a = watching(&[sample("a", 0, 1), sample("b", 0, 0)]);
+        press(&mut a, "p");
+        finish(&mut a, "a", Outcome::PullFailed, 0);
+        a.update(Msg::BatchDone);
+        pass(&mut a, 20, &[sample("a", 1, 1), sample("b", 0, 0)]);
+        assert_eq!(
+            (state(&a, "a"), selected(&a)),
+            ("pull failed".to_owned(), vec!["a"])
+        );
+        assert!(a.status_line().contains("is still selected"));
+        pass(&mut a, 40, &[sample("b", 0, 0)]);
+        assert!(!a.status_line().contains("selected"), "{}", a.status_line());
+    }
+
+    #[test]
+    fn a_repo_gone_from_the_table_moves_the_highlight_to_the_next() {
+        let three = [sample("a", 3, 0), sample("b", 2, 0), sample("c", 1, 0)];
+        for (keys, left, highlighted) in
+            [("j", [0, 2], "c"), ("G", [0, 1], "b"), ("G", [1, 2], "c")]
+        {
+            let mut a = watching(&three);
+            press(&mut a, keys);
+            pass(&mut a, 20, &left.map(|at| three[at].clone()));
+            assert_eq!((label(&a), a.screen), (highlighted, Screen::Repos));
+        }
+        let mut a = watching(&three);
+        pass(&mut a, 20, &[]);
+        assert!(a.current().is_none() && a.status_line() == "No repos found.");
+    }
+
+    #[test]
+    fn a_pass_with_no_repos_names_the_folders_it_searched() {
+        let place = |root: &str| Empty {
+            config: "c".into(),
+            roots: vec![(root.into(), 3)],
+        };
+        let mut a = App::new();
+        a.update(Msg::Loaded(vec![], place("old")));
+        tick(&mut a, 10);
+        a.take_changed();
+        a.update(Msg::Found(vec![], place("old")));
+        assert!(!a.take_changed());
+        a.update(Msg::Found(vec![], place("new")));
+        assert!(a.take_changed());
+        assert_eq!(a.searched(), Some(&place("new")));
+    }
+
+    #[test]
+    fn an_overtaken_pass_says_nothing_about_the_config() {
+        let mut a = watching(&[sample("a", 1, 0)]);
+        tick(&mut a, 10);
+        press(&mut a, "r");
+        load(&mut a, &[sample("a", 1, 0)]);
+        a.update(Msg::PassDone {
+            config_error: Some(Clean::new("old error")),
+        });
+        assert_eq!(a.status_line(), "");
+        // The other way round, a pass that reads the config clears an older error.
+        press(&mut a, "r");
+        a.update(Msg::LoadFailed(Clean::new("bad config")));
+        assert_eq!(a.status_line(), "bad config");
+        pass(&mut a, 30, &[sample("a", 1, 0)]);
+        assert_eq!(a.status_line(), "");
+    }
+
+    #[test]
+    fn a_repo_with_no_remote_has_no_pull_count_to_miss() {
+        let mut local = sample_blocked("local", 0, Block::NoRemote);
+        local.fetch_from = None;
+        let mut a = watching(&[sample("a", 0, 0)]);
+        pass(&mut a, 20, &[sample("a", 0, 0), local]);
+        assert_eq!(a.status_line(), "Everything is pushed and up to date.");
+    }
+
+    #[test]
+    fn every_step_of_a_question_is_drawn_and_dropped_keys_are_not() {
+        let mut a = app(&three());
+        let effects = press(&mut a, "a P");
+        a.take_changed();
+        planned(&mut a, &effects, &three());
+        assert!(a.take_changed() && a.needs_arming());
+        for key in ["y", "n", "Down", "Enter"] {
+            press(&mut a, key);
+            assert!(!a.take_changed(), "{key}");
+        }
+        a.set_window(80, 24); // the same size, as when the reader is woken
+        assert!(!a.take_changed());
+        a.arm();
+        assert!(a.take_changed());
+        a.set_window(79, 24);
+        assert!(a.take_changed() && !a.needs_arming());
+        a.set_window(80, 24);
+        assert!(a.take_changed() && a.needs_arming());
+        press(&mut a, "Esc");
+        assert!(a.take_changed() && !is_open(&a));
     }
 }

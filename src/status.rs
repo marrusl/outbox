@@ -1,6 +1,8 @@
 //! Read one repo from local data: what is unpushed, what can be pulled, and
 //! whether it may be pushed or pulled at all.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
@@ -46,6 +48,21 @@ const LOG_FIELDS: usize = 3;
 /// Upstream, push destination, the upstream's remote, and its name there.
 const TRACKING_FORMAT: &str =
     "--format=%(upstream)%00%(push)%00%(upstream:remotename)%00%(upstream:remoteref)";
+
+/// Every ref that a row can depend on.
+const REFS_FORMAT: &str = "--format=%(objectname) %(refname) %(symref)";
+const REFS: [&str; 3] = ["refs/heads", "refs/remotes", "refs/tags"];
+/// The repo's own settings, in its `.git` folder.
+const CONFIG_FILES: [&str; 2] = ["config", "config.worktree"];
+/// What git leaves in `.git` while something is not finished. Rebase first,
+/// since a rebase can leave the others too.
+const SIGNS: [(&str, Operation); 5] = [
+    ("rebase-merge", Operation::Rebasing),
+    ("rebase-apply", Operation::Rebasing),
+    ("MERGE_HEAD", Operation::Merging),
+    ("CHERRY_PICK_HEAD", Operation::CherryPicking),
+    ("REVERT_HEAD", Operation::Reverting),
+];
 
 /// A commit in one of the lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +311,9 @@ pub struct RepoStatus {
     pub pull: Result<PullTarget, Block>,
     /// Set by the fetch code: git's output when the last fetch failed.
     pub fetch_failed: Option<Vec<Clean>>,
+    /// What the cheap check saw when this was read. None if the read or the
+    /// check failed.
+    pub seen: Option<u64>,
 }
 
 impl RepoStatus {
@@ -311,7 +331,17 @@ impl RepoStatus {
             push: Err(block.clone()),
             pull: Err(block),
             fetch_failed: None,
+            seen: None,
         }
+    }
+
+    /// Equal in everything but `seen`, which is never shown.
+    pub fn shows_same(&self, other: &RepoStatus) -> bool {
+        let shown = |status: &Self| Self {
+            seen: None,
+            ..status.clone()
+        };
+        shown(self) == shown(other)
     }
 
     /// How many commits are unpushed. None for a repo that could not be read,
@@ -398,21 +428,38 @@ pub(crate) fn for_reading(git: &Git) -> Git {
 /// `read` with another limit, for tests.
 #[doc(hidden)]
 pub fn read_within(git: &Git, repo: &Repo, limit: Duration) -> RepoStatus {
-    // Replaced on success, so that an early end can never leave a target.
-    let mut status = RepoStatus::blocked(repo, Block::NotFound);
     if repo.missing {
-        return status;
+        return RepoStatus::blocked(repo, Block::NotFound);
     }
-    let reader = Reader {
-        git: for_reading(git),
-        dir: &repo.path,
-        limit,
-    };
-    if let Err(ReadError(lines)) = reader.fill(&mut status) {
-        status.push = Err(Block::ReadFailed(lines.clone()));
-        status.pull = Err(Block::ReadFailed(lines));
+    let reader = Reader::new(git, repo, limit);
+    reader.read(repo, reader.look(repo))
+}
+
+/// The cheap check: None if the repo still looks as it did at `seen`, otherwise
+/// a full read. For the timer only. Nothing that leads to a push may use it.
+pub fn read_if_changed(git: &Git, repo: &Repo, seen: Option<u64>) -> Option<RepoStatus> {
+    read_if_changed_within(git, repo, seen, READ_LIMIT)
+}
+
+/// `read_if_changed` with another limit than `READ_LIMIT`, for `read_each`.
+pub fn read_if_changed_within(
+    git: &Git,
+    repo: &Repo,
+    seen: Option<u64>,
+    limit: Duration,
+) -> Option<RepoStatus> {
+    if repo.missing {
+        return Some(RepoStatus::blocked(repo, Block::NotFound));
     }
-    status
+    let reader = Reader::new(git, repo, limit);
+    let look = reader.look(repo);
+    if let Ok(look) = &look
+        && look.seen.is_some()
+        && look.seen == seen
+    {
+        return None;
+    }
+    Some(reader.read(repo, look))
 }
 
 /// Why a read ended early, in lines for `Block::ReadFailed`.
@@ -444,6 +491,14 @@ impl ReadError {
         }
         Self(lines)
     }
+}
+
+/// The first step of every read, and all of the cheap check.
+struct Look {
+    /// Sums up what was found. None if some of it could not be read.
+    seen: Option<u64>,
+    /// What `git status` printed.
+    status: Vec<u8>,
 }
 
 /// What `git status` says about the checkout.
@@ -479,11 +534,91 @@ struct Reader<'a> {
     limit: Duration,
 }
 
-impl Reader<'_> {
-    /// Read everything into `status`. After an error it holds what was found
-    /// until then, and neither target.
-    fn fill(&self, status: &mut RepoStatus) -> Result<(), ReadError> {
-        let head = self.head()?;
+impl<'a> Reader<'a> {
+    fn new(git: &Git, repo: &'a Repo, limit: Duration) -> Self {
+        Self {
+            git: for_reading(git),
+            dir: &repo.path,
+            limit,
+        }
+    }
+
+    /// Look at what tells whether a repo changed. An error means that the repo
+    /// cannot be read, or that a git was cut short and no other should follow.
+    fn look(&self, repo: &Repo) -> Result<Look, ReadError> {
+        let mut hasher = DefaultHasher::new();
+        (&repo.path, repo.label.as_str(), repo.may_push).hash(&mut hasher);
+        let files_known = self.hash_files(&mut hasher).is_ok();
+        let refs_known = self.hash_refs(&mut hasher)?;
+        // Last, because the read that may follow goes on from this.
+        let status = self.output(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=normal",
+        ])?;
+        status.hash(&mut hasher);
+        Ok(Look {
+            seen: (files_known && refs_known).then(|| hasher.finish()),
+            status,
+        })
+    }
+
+    /// Add the repo's settings, and what git has not finished.
+    fn hash_files(&self, hasher: &mut DefaultHasher) -> std::io::Result<()> {
+        let git_dir = self.dir.join(".git");
+        for name in CONFIG_FILES {
+            let text = match std::fs::read(git_dir.join(name)) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            text.hash(hasher);
+        }
+        for (name, _) in SIGNS {
+            git_dir.join(name).try_exists()?.hash(hasher);
+        }
+        Ok(())
+    }
+
+    /// Add where every branch and tag is. False if git could not say, which is
+    /// an error only if it was cut short.
+    fn hash_refs(&self, hasher: &mut DefaultHasher) -> Result<bool, ReadError> {
+        let [heads, remotes, tags] = REFS;
+        let out = self.run(&["for-each-ref", REFS_FORMAT, heads, remotes, tags]);
+        let Ok(out) = out else {
+            return Ok(false);
+        };
+        if matches!(out.end, End::TimedOut | End::Stopped) {
+            return Err(ReadError::failed(&out));
+        }
+        out.stdout.hash(hasher);
+        Ok(out.ok())
+    }
+
+    /// Read everything, going on from the first step.
+    fn read(&self, repo: &Repo, look: Result<Look, ReadError>) -> RepoStatus {
+        // Replaced on success, so that an early end can never leave a target.
+        let mut status = RepoStatus::blocked(repo, Block::NotFound);
+        let seen = look.and_then(|look| {
+            self.fill(&mut status, &look.status)?;
+            Ok(look.seen)
+        });
+        match seen {
+            Ok(seen) => status.seen = seen,
+            Err(ReadError(lines)) => {
+                status.push = Err(Block::ReadFailed(lines.clone()));
+                status.pull = Err(Block::ReadFailed(lines));
+            }
+        }
+        status
+    }
+
+    /// Read everything into `status`, given what `git status` printed. After an
+    /// error it holds what was found until then, and neither target.
+    fn fill(&self, status: &mut RepoStatus, head: &[u8]) -> Result<(), ReadError> {
+        let head = parse_status(head).ok_or_else(|| ReadError::unexpected("status"))?;
         status.branch = head.branch.as_deref().map(Clean::new);
         status.changed = head.changed;
 
@@ -573,17 +708,6 @@ impl Reader<'_> {
             }),
         };
         Ok(())
-    }
-
-    fn head(&self) -> Result<Head, ReadError> {
-        let out = self.output(&[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            "--untracked-files=normal",
-        ])?;
-        parse_status(&out).ok_or_else(|| ReadError::unexpected("status"))
     }
 
     fn tracking(&self, branch: &str) -> Result<Tracking, ReadError> {
@@ -681,16 +805,8 @@ impl Reader<'_> {
 
     /// What git has not finished here, by the files it leaves.
     fn operation(&self) -> Result<Option<Operation>, ReadError> {
-        // Rebase first, since a rebase can leave the others too.
-        let signs = [
-            ("rebase-merge", Operation::Rebasing),
-            ("rebase-apply", Operation::Rebasing),
-            ("MERGE_HEAD", Operation::Merging),
-            ("CHERRY_PICK_HEAD", Operation::CherryPicking),
-            ("REVERT_HEAD", Operation::Reverting),
-        ];
         let git_dir = self.dir.join(".git");
-        for (name, operation) in signs {
+        for (name, operation) in SIGNS {
             match git_dir.join(name).try_exists() {
                 Ok(true) => return Ok(Some(operation)),
                 Ok(false) => {}
@@ -846,8 +962,6 @@ fn parse_tags(list: &str) -> Option<Vec<Clean>> {
 /// pull, with this many commits waiting.
 #[cfg(test)]
 pub(crate) fn sample(label: &str, unpushed: usize, to_pull: usize) -> RepoStatus {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
     let commit = |position: usize| {
         let mut hasher = DefaultHasher::new();
         label.hash(&mut hasher);
@@ -901,6 +1015,7 @@ pub(crate) fn sample(label: &str, unpushed: usize, to_pull: usize) -> RepoStatus
             upstream: upstream.to_owned(),
         }),
         fetch_failed: None,
+        seen: None,
     }
 }
 

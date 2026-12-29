@@ -781,3 +781,22 @@ fn hook_output_cannot_draw_on_the_screen() {
     t.wait_screen("api: pushed 1");
     assert!(t.screen().contents().starts_with("  Repo"));
 }
+
+#[test]
+fn shows_new_commits_without_a_key_and_then_goes_quiet() {
+    let w = World::new();
+    let r = w.repo("api");
+    let mut t = open(&w, &[]);
+    t.wait_screen("Everything is pushed");
+    w.commit(&r, "by an agent");
+    t.wait_screen_for("To push (1)", Duration::from_secs(20)); // the one test that waits for a real pass
+    let written = t.raw().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(t.raw().len(), written);
+    assert_ne!(
+        w.remote_tip("api", "main"),
+        w.sh(&r, &["rev-parse", "HEAD"])
+    );
+    t.send("q");
+    assert_eq!(t.exit_code(), 0);
+}

@@ -1,6 +1,7 @@
 //! Fetch repos from their remotes, and read many of them at once.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use crate::discover::Repo;
 use crate::git::{End, FETCH_LIMIT, Git, GitOutput};
-use crate::status::{RepoStatus, read};
+use crate::status::{RepoStatus, read, read_if_changed_within};
 use crate::text::Clean;
 
 /// How many repos are fetched or read at the same time.
@@ -20,6 +21,9 @@ pub const AT_ONCE: usize = 8;
 const STALL_BYTES_PER_SECOND: &str = "1";
 const STALL_SECONDS: &str = "20";
 const SECONDS_PER_MINUTE: u64 = 60;
+
+/// `RepoStatus::seen` by repo path.
+pub type Seen = HashMap<PathBuf, u64>;
 
 /// Fetch one repo if it has somewhere to fetch from, then read it.
 ///
@@ -49,6 +53,25 @@ pub fn read_all(git: &Git, repos: &[Repo]) -> Vec<RepoStatus> {
     let mut found: Vec<_> = receiver.into_iter().collect();
     found.sort_by_key(|&(index, _)| index);
     found.into_iter().map(|(_, status)| status).collect()
+}
+
+/// Run `read_if_changed_within` on every repo, calling `done` from worker threads
+/// for each one that changed.
+///
+/// If `done` panics, so does this, as `fetch_all` does.
+pub fn read_each(
+    git: &Git,
+    repos: &[Repo],
+    seen: &Seen,
+    limit: Duration,
+    done: &(dyn Fn(RepoStatus) + Sync),
+) {
+    for_each(repos, &|_, repo| {
+        let seen = seen.get(&repo.path).copied();
+        if let Some(status) = read_if_changed_within(git, repo, seen, limit) {
+            done(status);
+        }
+    });
 }
 
 /// Fetch and read every repo, calling `done` from worker threads as each finishes.
