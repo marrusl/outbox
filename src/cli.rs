@@ -1,17 +1,24 @@
 //! Arguments and the plain commands.
 
 use std::cmp::Reverse;
-use std::io::{self, ErrorKind, Write};
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use clap::CommandFactory;
+use rustix::io::retry_on_intr;
+use rustix::termios::{QueueSelector, tcflush};
 
+use crate::batch::{BatchEvent, Job, Outcome, Report, run_batch};
 use crate::config::{Config, ConfigError, EXAMPLE, Root, Source};
 use crate::discover::{NameError, Repo, closest, discover, resolve};
 use crate::fetch::{fetch_all, read_all};
-use crate::git::{Git, Stop};
+use crate::git::{Git, Stop, StopLevel};
 use crate::platform::config_path;
+use crate::push::PushPlan;
 use crate::status::{Block, RepoStatus, row, summary_line};
 use crate::text::{Clean, width};
 
@@ -28,6 +35,12 @@ pub const INTERRUPTED: u8 = 130;
 const SETUP_PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
 /// The heading of the name column.
 const NAME_HEADING: &str = "Repo";
+/// How often the wait for an answer looks for a Ctrl+C.
+const ANSWER_POLL: Duration = Duration::from_millis(100);
+/// More than the longest line a terminal gives at once: 1024 bytes on macOS and
+/// 4096 on Linux. So one read takes a whole line and leaves none of it for the
+/// shell.
+const ANSWER_LIMIT: usize = 8 * 1024;
 
 // The comments on `Cli` and `CliCommand` are also what `--help` prints.
 
@@ -71,7 +84,7 @@ pub enum CliCommand {
 
 /// Run a command, writing results to `out` and errors to stderr. Returns the exit code.
 ///
-/// `status` and `summary` install signal handlers for the whole process.
+/// Every command that runs git installs signal handlers for the whole process.
 pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
     let explicit = cli.config.as_deref();
     // Development must never read the person's own config by accident.
@@ -86,8 +99,8 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
             USAGE
         }
         (Some(CliCommand::Status { fetch }), Some(source)) => status(&source, fetch, out),
-        (Some(CliCommand::Pull { .. }), _) => not_built("pull"),
-        (Some(CliCommand::Push { .. }), _) => not_built("push"),
+        (Some(CliCommand::Pull { repos }), Some(source)) => pull(&source, &repos, out),
+        (Some(CliCommand::Push { repos }), Some(source)) => push(&source, &repos, out),
         (None, _) if cli.words.is_empty() => {
             complain("The full screen view is not built yet. Try \"outbox status\".");
             USAGE
@@ -97,11 +110,6 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
             USAGE
         }
     }
-}
-
-fn not_built(command: &str) -> u8 {
-    complain(&format!("outbox: {command} is not built yet."));
-    USAGE
 }
 
 /// Where the config is. None without a home folder. An empty or relative `HOME`
@@ -138,11 +146,13 @@ fn print(out: &mut dyn Write, text: &str, code: u8) -> u8 {
     }
 }
 
-/// `Git` for a command that only reads or fetches: the first Ctrl+C ends it.
+/// `Git` for reads and fetches: the first Ctrl+C ends it. Pushes and pulls get
+/// one made with the plain stop that comes with it, so that the first Ctrl+C
+/// lets the one under way finish.
 ///
-/// Before it prints anything, the command calls `exit_on_signal` on the stop
-/// that comes with it, and then checks `stopped`. Otherwise Ctrl+C could not
-/// end a write that waits for its reader.
+/// Once only printing is left, the command calls `exit_on_signal` on that stop,
+/// and then checks `stopped`. Otherwise Ctrl+C could not end a write that waits
+/// for its reader.
 ///
 /// Call it once the folder search is done. Until then Ctrl+C has to end the
 /// program the normal way, because nothing else can end a search that hangs on
@@ -152,6 +162,22 @@ fn stoppable_git() -> io::Result<(Stop, Git)> {
     stop.listen()?;
     let git = Git::default().ending_with(&stop.eager());
     Ok((stop, git))
+}
+
+/// `stoppable_git`, or the exit code once the person knows why there is none.
+fn stoppable_git_or_code() -> Result<(Stop, Git), u8> {
+    stoppable_git().map_err(|error| {
+        complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
+        INCOMPLETE
+    })
+}
+
+/// The config, or the exit code once the person knows what is wrong with it.
+fn load(source: &Source) -> Result<Config, u8> {
+    source.load().map_err(|error| {
+        complain(&config_problem(&error, source));
+        USAGE
+    })
 }
 
 /// `outbox summary`. It runs in shell greetings, so nothing makes it fail.
@@ -193,20 +219,14 @@ fn unreadable(status: &RepoStatus) -> bool {
 
 /// `outbox status`.
 fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
-    let config = match source.load() {
+    let config = match load(source) {
         Ok(config) => config,
-        Err(error) => {
-            complain(&config_problem(&error, source));
-            return USAGE;
-        }
+        Err(code) => return code,
     };
     let repos = discover(&config);
-    let (stop, git) = match stoppable_git() {
+    let (stop, git) = match stoppable_git_or_code() {
         Ok(both) => both,
-        Err(error) => {
-            complain(&format!("outbox: cannot listen for Ctrl+C: {error}"));
-            return INCOMPLETE;
-        }
+        Err(code) => return code,
     };
     let mut statuses = if fetch {
         fetch_each(&git, &repos)
@@ -232,6 +252,238 @@ fn status(source: &Source, fetch: bool, out: &mut dyn Write) -> u8 {
         complain(&line);
     }
     code
+}
+
+/// `outbox pull`.
+fn pull(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
+    let repos = match pick(source, names, out) {
+        Ok(repos) => repos,
+        Err(code) => return code,
+    };
+    let (stop, git) = match stoppable_git_or_code() {
+        Ok(both) => both,
+        Err(code) => return code,
+    };
+    // Without a fetch, because each pull begins with its own.
+    let statuses = read_all(&git, &repos);
+    let mut jobs = Vec::new();
+    let mut skips = String::new();
+    for status in &statuses {
+        match &status.pull {
+            Ok(target) => jobs.push(Job::Pull(target.clone())),
+            Err(block) => {
+                skips += &format!("Skipping {}: {}\n", status.repo.label, block.word());
+            }
+        }
+    }
+    let nothing = jobs.is_empty();
+    if nothing {
+        stop.exit_on_signal(INTERRUPTED);
+        skips.insert_str(0, "Nothing to pull.\n");
+    }
+    // A read that was cut short looks like a repo to skip.
+    if git.stopped() {
+        return INTERRUPTED;
+    }
+    let skipped = statuses.iter().any(|status| status.pull.is_err());
+    let code = print(out, &skips, if skipped { INCOMPLETE } else { DONE });
+    for line in reasons(&statuses) {
+        complain(&line);
+    }
+    if nothing {
+        return code;
+    }
+    run_jobs(jobs, &stop, code, out)
+}
+
+/// `outbox push`. Only a person at a terminal who was shown the plan, and typed
+/// yes after that, gets anything pushed.
+fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        complain("outbox: push needs a terminal, to show the commits and ask");
+        return USAGE;
+    }
+    let repos = match pick(source, names, out) {
+        Ok(repos) => repos,
+        Err(code) => return code,
+    };
+    let (stop, git) = match stoppable_git_or_code() {
+        Ok(both) => both,
+        Err(code) => return code,
+    };
+    let mut statuses = fetch_each(&git, &repos);
+    if git.stopped() {
+        return INTERRUPTED;
+    }
+    statuses.sort_by_key(|status| repos.iter().position(|repo| repo.path == status.repo.path));
+    let plan = PushPlan::new(&statuses, None);
+    let code = if plan.has_skipped() { INCOMPLETE } else { DONE };
+    // Not on stderr, which may lead elsewhere: the person has to know that the
+    // list may be out of date.
+    let remarks = reasons(&statuses).into_iter().chain(plan.notes());
+    if plan.is_empty() {
+        stop.exit_on_signal(INTERRUPTED);
+        if git.stopped() {
+            return INTERRUPTED;
+        }
+        let text = remarks.fold("Nothing to push.\n".to_owned(), |text, line| {
+            text + &line + "\n"
+        });
+        return print(out, &text, code);
+    }
+    let lines: Vec<_> = plan.body().into_iter().chain(remarks).collect();
+    let answer = ask(&lines, &plan.question(), &stop.eager(), out);
+    // The stop is looked at last, so that Ctrl+C wins over a yes before it.
+    if matches!(&answer, Ok(typed) if is_yes(typed)) && !git.stopped() {
+        let jobs = plan.confirm().into_iter().map(Job::Push).collect();
+        return run_jobs(jobs, &stop, code, out);
+    }
+    stop.exit_on_signal(INTERRUPTED);
+    // Without a newline typed, the cursor is still behind the question.
+    let start = match &answer {
+        Ok(typed) if typed.ends_with(b"\n") => "",
+        _ => "\n",
+    };
+    if git.stopped() {
+        // The terminal may be gone, which changes nothing.
+        let _ = write_all(out, start);
+        return INTERRUPTED;
+    }
+    let code = print(out, &format!("{start}Nothing was pushed.\n"), INCOMPLETE);
+    if let Err(error) = answer {
+        complain(&format!("outbox: cannot ask: {error}"));
+    }
+    code
+}
+
+/// The repos with these names, or all of them. Or the exit code, once the
+/// person knows why there are none.
+fn pick(source: &Source, names: &[String], out: &mut dyn Write) -> Result<Vec<Repo>, u8> {
+    let config = load(source)?;
+    match resolve(&discover(&config), names) {
+        Ok(repos) if repos.is_empty() => Err(print(out, &nothing_found(&config, source), DONE)),
+        Ok(repos) => Ok(repos),
+        Err(error) => {
+            complain(&format!("outbox: {error}"));
+            Err(USAGE)
+        }
+    }
+}
+
+/// Show these lines and then the question, and return what `read_answer` gives.
+/// Empty after a stop request.
+///
+/// An error means that something could not be shown or read.
+fn ask(lines: &[String], question: &str, stop: &Stop, out: &mut dyn Write) -> io::Result<Vec<u8>> {
+    let stopped = || stop.level() == StopLevel::Now;
+    for line in lines {
+        if stopped() {
+            return Ok(Vec::new());
+        }
+        write_all(out, &format!("{line}\n"))?;
+    }
+    write_all(out, &format!("{question} [y/N] "))?;
+    // Whatever was typed by now was typed before the question could be read.
+    retry_on_intr(|| tcflush(rustix::stdio::stdin(), QueueSelector::IFlush))?;
+    // On a thread, because Ctrl+C does not end a read. Waiting with `poll` for
+    // something to read is not enough: on macOS it does not work on `/dev/tty`,
+    // and a program that was in the background can find its input taken by then.
+    // After a stop the thread lasts until the program ends, which is soon.
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        // Nobody listens after a stop.
+        let _ = sender.send(read_answer());
+    })?;
+    while !stopped() {
+        match receiver.recv_timeout(ANSWER_POLL) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Read up to and including the first control character, which normally is
+/// Enter. Without one, up to the end of the input.
+fn read_answer() -> io::Result<Vec<u8>> {
+    let mut typed = Vec::new();
+    loop {
+        let mut chunk = [0; ANSWER_LIMIT];
+        let count = retry_on_intr(|| rustix::io::read(rustix::stdio::stdin(), &mut chunk))?;
+        typed.extend(&chunk[..count]);
+        // A terminal in raw mode gives each key at once, and Ctrl+C as a
+        // character. So any control character ends the answer.
+        let end = typed.iter().position(u8::is_ascii_control);
+        if let Some(end) = end {
+            typed.truncate(end + 1);
+        }
+        if end.is_some() || count == 0 || typed.len() >= ANSWER_LIMIT {
+            return Ok(typed);
+        }
+    }
+}
+
+/// Whether this is `y` or `yes`, in any case, and then Enter.
+fn is_yes(typed: &[u8]) -> bool {
+    // Enter gives `\r` in raw mode.
+    let Some((b'\n' | b'\r', word)) = typed.split_last() else {
+        return false;
+    };
+    let word = word.trim_ascii();
+    word.eq_ignore_ascii_case(b"y") || word.eq_ignore_ascii_case(b"yes")
+}
+
+/// Run the jobs, print what became of each and then a total. Returns the exit
+/// code, which is `code` if all of them were done.
+fn run_jobs(jobs: Vec<Job>, stop: &Stop, mut code: u8, out: &mut dyn Write) -> u8 {
+    // With the stop, so that the second Ctrl+C also ends the read that follows
+    // each job. Its result is not used here.
+    let git = Git::default().ending_with(stop);
+    let mut counts = BTreeMap::new();
+    run_batch(&git, jobs, stop, &mut |event| {
+        let BatchEvent::Finished(report) = event else {
+            return;
+        };
+        if !report.outcome.is_done() {
+            code = INCOMPLETE;
+        }
+        *counts.entry(in_total(&report.outcome)).or_default() += 1;
+        code = print(out, &told(&report), code);
+    });
+    stop.exit_on_signal(INTERRUPTED);
+    let stopped = stop.level() != StopLevel::Run;
+    let code = print(out, &total(&counts), code);
+    if stopped { INTERRUPTED } else { code }
+}
+
+/// What became of one repo, with its output below it.
+fn told(report: &Report) -> String {
+    let mut text = format!("{}: {}\n", report.repo.label, report.outcome.word());
+    for line in &report.output {
+        text += &format!("  {line}\n");
+    }
+    text
+}
+
+/// "2 pushed, 1 failed."
+fn total(counts: &BTreeMap<(u8, &str), usize>) -> String {
+    let parts = counts.iter().map(|((_, word), n)| format!("{n} {word}"));
+    format!("{}.\n", parts.collect::<Vec<_>>().join(", "))
+}
+
+/// Its place and its word in the total.
+fn in_total(outcome: &Outcome) -> (u8, &'static str) {
+    match outcome {
+        Outcome::Pushed(_) => (0, "pushed"),
+        Outcome::AlreadyPushed => (1, "already pushed"),
+        Outcome::Pulled(_) => (2, "pulled"),
+        Outcome::UpToDate => (3, "up to date"),
+        Outcome::Unknown => (4, "unknown"),
+        Outcome::PushFailed | Outcome::FetchFailed | Outcome::PullFailed => (5, "failed"),
+        Outcome::Changed => (6, "skipped"),
+        Outcome::NotStarted => (7, "not started"),
+    }
 }
 
 /// Fetch and read every repo, in the order they finish.
@@ -405,6 +657,51 @@ mod tests {
             assert_eq!(describe(&cli), want, "{line}");
         }
         assert!(Cli::try_parse_from(["outbox", "--yes", "api"]).is_err());
+    }
+
+    #[test]
+    fn only_yes_and_enter_is_a_yes() {
+        for typed in ["y\n", "Y\n", "yes\n", "YeS\r", " y \n"] {
+            assert!(is_yes(typed.as_bytes()), "{typed:?}");
+        }
+        for typed in [
+            "",
+            "\n",
+            "y",
+            "yes",
+            "n\n",
+            "ye\n",
+            "yy\n",
+            "y y\n",
+            "y\t",
+            "y\u{3}",
+            "\u{ff59}\n",
+        ] {
+            assert!(!is_yes(typed.as_bytes()), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn the_total_names_every_kind_of_end() {
+        let mut counts = BTreeMap::new();
+        for outcome in [
+            Outcome::NotStarted,
+            Outcome::Changed,
+            Outcome::FetchFailed,
+            Outcome::PullFailed,
+            Outcome::PushFailed,
+            Outcome::Unknown,
+            Outcome::UpToDate,
+            Outcome::Pulled(5),
+            Outcome::AlreadyPushed,
+            Outcome::Pushed(5),
+            Outcome::Pushed(1),
+        ] {
+            *counts.entry(in_total(&outcome)).or_default() += 1;
+        }
+        let want = "2 pushed, 1 already pushed, 1 pulled, 1 up to date, \
+                    1 unknown, 3 failed, 1 skipped, 1 not started.\n";
+        assert_eq!(total(&counts), want);
     }
 
     #[test]

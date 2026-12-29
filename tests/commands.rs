@@ -10,7 +10,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::World;
+use support::{World, behind};
 
 /// What it wrote to stdout.
 fn text(out: &Output) -> String {
@@ -483,19 +483,113 @@ fn wait_for(file: &Path) {
 fn what_is_not_built_says_so() {
     let w = World::new();
     let c = w.config("");
-    let c = c.to_str().unwrap();
-    for (words, want) in [
-        (
-            &[][..],
-            "The full screen view is not built yet. Try \"outbox status\".\n",
-        ),
-        (&["push", "api"], "outbox: push is not built yet.\n"),
-        (&["pull"], "outbox: pull is not built yet.\n"),
-    ] {
-        let out = w.outbox(&[words, &["--config", c]].concat());
-        assert_eq!(
-            (code(&out), text(&out).as_str(), errors(&out).as_str()),
-            (2, "", want)
-        );
+    let out = w.outbox(&["--config", c.to_str().unwrap()]);
+    let want = "The full screen view is not built yet. Try \"outbox status\".\n";
+    assert_eq!(
+        (code(&out), text(&out).as_str(), errors(&out).as_str()),
+        (2, "", want)
+    );
+}
+
+#[test]
+fn push_needs_a_terminal() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.commit(&r, "two");
+    let c = w.config("roots = [\"{w}/work\"]");
+    for args in [&["push", "api"][..], &["push"]] {
+        let out = w.outbox(&[args, &["--config", c.to_str().unwrap()]].concat());
+        assert_eq!(code(&out), 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("terminal"));
     }
+    assert_ne!(
+        w.remote_tip("api", "main"),
+        w.sh(&r, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn pull_reports_each_repo() {
+    let w = World::new();
+    behind(&w, "api", "theirs");
+    let lone = w.repo("lone");
+    let c = w.config("roots = [\"{w}/work\"]");
+    let c = c.to_str().unwrap();
+    let out = w.outbox(&["pull", "API", "--config", c]);
+    assert!(text(&out).contains("api: pulled 1"));
+    assert_eq!(code(&out), 0);
+    w.sh(&lone, &["remote", "remove", "origin"]);
+    let out = w.outbox(&["pull", "--config", c]);
+    assert!(text(&out).contains("Skipping lone: no remote"));
+    assert_eq!(code(&out), 1);
+    let out = w.outbox(&["pull", "api", "lnoe", "--config", c]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean lone?"));
+    assert_eq!((code(&out), text(&out).as_str()), (2, ""));
+}
+
+#[test]
+fn a_pull_says_what_became_of_everything() {
+    let w = World::new();
+    let config = "roots = [\"{w}/work\"]";
+    let pull = |names: &[&str]| {
+        let c = w.config(config);
+        let out = w.outbox(&[&["pull"], names, &["--config", c.to_str().unwrap()]].concat());
+        (code(&out), text(&out), errors(&out))
+    };
+    std::fs::create_dir(w.path().join("work")).unwrap();
+    let (code, printed, _) = pull(&[]);
+    assert!(printed.starts_with("No repos found under "), "{printed}");
+    assert_eq!(code, 0);
+
+    w.repo("api");
+    w.repo("website");
+    let current = "api: up to date\nwebsite: up to date\n2 up to date.\n";
+    assert_eq!(pull(&[]), (0, current.into(), String::new()));
+
+    let notes = behind(&w, "notes", "theirs");
+    w.sh(&notes, &["fetch", "-q"]);
+    std::fs::write(notes.join("theirs"), "mine\n").unwrap();
+    let lone = w.repo("lone");
+    w.sh(&lone, &["remote", "remove", "origin"]);
+    // In the order given, and each repo once.
+    let (code, printed, _) = pull(&["website", "notes", "WEBSITE", "lone"]);
+    let start = "Skipping lone: no remote\nwebsite: up to date\nnotes: pull failed\n  ";
+    assert!(printed.starts_with(start), "{printed}");
+    assert!(
+        printed.ends_with("\n1 up to date, 1 failed.\n"),
+        "{printed}"
+    );
+    assert_eq!(code, 1);
+
+    let blocked = "Nothing to pull.\nSkipping lone: no remote\n";
+    assert_eq!(pull(&["lone"]), (1, blocked.into(), String::new()));
+
+    std::fs::write(lone.join(".git/HEAD"), "nonsense").unwrap();
+    let (code, printed, errors) = pull(&["lone"]);
+    let blocked = "Nothing to pull.\nSkipping lone: read failed\n";
+    assert_eq!((code, printed.as_str()), (1, blocked));
+    assert!(errors.starts_with("outbox: lone: fatal: "), "{errors}");
+}
+
+#[test]
+fn an_interrupted_pull_starts_no_more() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.repo("website");
+    let mark = w.path().join("fetching");
+    let slow = format!("echo >{}; sleep 2; git-upload-pack", mark.display());
+    w.sh(&r, &["config", "remote.origin.uploadpack", &slow]);
+    let c = w.config("roots = [\"{w}/work\"]");
+    let child = w
+        .command(&["pull", "--config", c.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&mark);
+    let pid = child.id().to_string();
+    let kill = Command::new("kill").args(["-INT", &pid]).status();
+    assert!(kill.unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    let want = "api: up to date\nwebsite: not started\n1 up to date, 1 not started.\n";
+    assert_eq!((code(&out), text(&out).as_str()), (130, want));
 }

@@ -4,13 +4,20 @@
 #![allow(dead_code)]
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use outbox::discover::Repo;
 use outbox::git::{CommitId, Git, own_session};
 use outbox::text::Clean;
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use rustix::termios::{OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
 /// Git settings for every test. No upkeep, so git leaves no process behind.
 const GIT_CONFIG: &str = "\
@@ -22,6 +29,10 @@ const GIT_CONFIG: &str = "\
 [maintenance]
 \tauto = false
 ";
+
+/// How long a terminal test waits for a text or an exit before it fails.
+const TERM_WAIT: Duration = Duration::from_secs(10);
+const TERM_POLL: Duration = Duration::from_millis(10);
 
 /// A temporary folder that holds repos, their bare remotes and a home folder.
 /// It is deleted when dropped.
@@ -227,4 +238,165 @@ pub fn executable(path: &Path, text: &str) {
     input.write_all(text.as_bytes()).unwrap();
     drop(input);
     assert!(shell.wait().unwrap().success());
+}
+
+/// A program in a real terminal.
+pub struct Term {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Option<Box<dyn Write + Send>>,
+    seen: Arc<Mutex<Vec<u8>>>,
+    /// Ends when the terminal does, or at the next output once `closing` is set.
+    reader: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
+    /// The program's side of the terminal.
+    tty: PathBuf,
+}
+
+impl Term {
+    /// The binary with this world's environment, in a terminal of this size.
+    /// It gets no config here, and a debug build refuses to run without one.
+    pub fn outbox(
+        world: &World,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(&str, &str)],
+    ) -> Self {
+        let command = [&[env!("CARGO_BIN_EXE_outbox")], args].concat();
+        Self::program(world, &command, cols, rows, env)
+    }
+
+    /// Any program, such as a shell that starts the binary, in the same way.
+    pub fn program(
+        world: &World,
+        command: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(&str, &str)],
+    ) -> Self {
+        let mut builder = CommandBuilder::new(command[0]);
+        builder.args(&command[1..]);
+        for (name, value) in world.env() {
+            builder.env(name, value);
+        }
+        builder.env_remove("XDG_CONFIG_HOME");
+        for (name, value) in env {
+            builder.env(name, value);
+        }
+        builder.cwd(world.path());
+        let size = PtySize {
+            rows,
+            cols,
+            ..PtySize::default()
+        };
+        let pty = native_pty_system().openpty(size).unwrap();
+        let tty = pty.master.tty_name().unwrap();
+        let child = pty.slave.spawn_command(builder).unwrap();
+        let writer = pty.master.take_writer().unwrap();
+        let mut output = pty.master.try_clone_reader().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let (seen_too, closing_too) = (Arc::clone(&seen), Arc::clone(&closing));
+        let reader = thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(count @ 1..) = output.read(&mut chunk) {
+                seen_too.lock().unwrap().extend(&chunk[..count]);
+                if closing_too.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+        // The rest of `pty` is dropped here. An open program's side would hide
+        // the end of the program, and an open master would prevent a hang-up.
+        Self {
+            child,
+            writer: Some(writer),
+            seen,
+            reader: Some(reader),
+            closing,
+            tty,
+        }
+    }
+
+    /// Wait up to 10 seconds for text to appear in the raw output, or panic with what did.
+    pub fn wait_for(&self, text: &str) {
+        let started = Instant::now();
+        while !self.raw().contains(text) {
+            assert!(
+                started.elapsed() < TERM_WAIT,
+                "no {text:?} in: {}",
+                self.raw()
+            );
+            thread::sleep(TERM_POLL);
+        }
+    }
+
+    /// Type these keys.
+    pub fn send(&mut self, keys: &str) {
+        self.send_bytes(keys.as_bytes());
+    }
+
+    /// Type these bytes, which need not be text.
+    pub fn send_bytes(&mut self, keys: &[u8]) {
+        let writer = self.writer.as_mut().expect("the terminal is open");
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    }
+
+    /// Everything printed so far, with what the terminal echoed.
+    pub fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+    }
+
+    /// Close the terminal, as closing its window does: every copy of the master side, the reader thread's too.
+    pub fn hang_up(&mut self) {
+        let mut tty = File::options()
+            .read(true)
+            .write(true)
+            .open(&self.tty)
+            .unwrap();
+        // Works around the writer of portable-pty, which types a newline and
+        // the end-of-input key when it is dropped, unless there is no such key.
+        // A closing window types nothing, and the newline would be an answer.
+        let mut modes = tcgetattr(&tty).unwrap();
+        modes.special_codes[SpecialCodeIndex::VEOF] = 0;
+        tcsetattr(&tty, OptionalActions::Now, &modes).unwrap();
+        self.writer = None;
+        self.closing.store(true, Ordering::SeqCst);
+        // Wakes the reader. An error means that it was awake and is gone.
+        let _ = tty.write_all(b".");
+        self.reader.take().unwrap().join().unwrap();
+    }
+
+    /// Wait up to 10 seconds for the exit code.
+    pub fn exit_code(&mut self) -> u32 {
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < TERM_WAIT,
+                "still running: {}",
+                self.raw()
+            );
+            thread::sleep(TERM_POLL);
+        };
+        // So that `raw` has all of the output.
+        while self.reader.as_ref().is_some_and(|r| !r.is_finished()) {
+            assert!(started.elapsed() < TERM_WAIT, "the terminal is still open");
+            thread::sleep(TERM_POLL);
+        }
+        status.exit_code()
+    }
+}
+
+impl Drop for Term {
+    /// Leaves no program behind when a test fails.
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
