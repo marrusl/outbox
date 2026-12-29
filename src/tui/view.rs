@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use crate::batch::{Outcome, Report};
 use crate::cli::{NAME_HEADING, no_repos};
 use crate::push::{PlanLine, PushPlan};
-use crate::status::{self, Block, Commit, RepoStatus};
+use crate::status::{self, Block, Commit, CommitDetail, RepoStatus};
 use crate::text::{Clean, cut_end, cut_middle, width, wrap};
 use crate::tui::app::{Activity, App, Overlay, Row, Screen};
 
@@ -52,6 +52,10 @@ const SPARE_ROWS: u16 = 4;
 const TITLE_ROWS: usize = 2;
 
 const HINT: &str = "space select | a all | p pull | P push | enter commits | o GitHub | ? help";
+/// In a list with a commit to open.
+const HINT_IN_LIST: &str =
+    "space select | p pull | P push | enter open | esc back | o GitHub | ? help";
+/// In the right pane otherwise, and in one commit.
 const HINT_IN_COMMITS: &str =
     "space select | a all | p pull | P push | esc back | o GitHub | ? help";
 const HINT_IN_HELP: &str = "esc back";
@@ -59,6 +63,7 @@ const HINT_WITH_OUTPUT: &str =
     "space select | a all | p pull | P push | enter output | esc close | ? help";
 const HINT_IN_RUN: &str = "enter commits | o GitHub | ? help | ctrl+c stop";
 const HINT_IN_RUN_WITH_OUTPUT: &str = "enter output | esc close | o GitHub | ? help | ctrl+c stop";
+const HINT_IN_RUN_IN_LIST: &str = "enter open | esc back | o GitHub | ? help | ctrl+c stop";
 const HINT_IN_RUN_IN_PANE: &str = "esc back | o GitHub | ? help | ctrl+c stop";
 const HINT_PREPARING: &str = "esc cancel";
 /// In the dialog, before and after `y` counts.
@@ -79,6 +84,15 @@ const OUTPUT_ROWS: u16 = 2;
 const OUTPUT_LINE_ROWS: usize = 10;
 const INDENT: &str = "  ";
 
+/// Rows of one commit besides its text: the title, and the place in it.
+const COMMIT_ROWS: u16 = 2;
+/// How many rows of a long line of a message are wrapped at a time.
+const WRAPPED_AT_ONCE: usize = 4;
+/// The letter for the kind of change, and the space after it.
+const FILE_KIND_WIDTH: usize = 2;
+const READING: &str = "Reading this commit.";
+const UNREAD: &str = "Could not read this commit.";
+
 /// Every key and what it does.
 const KEYS: [(&str, &str); 15] = [
     ("Up, Down, j, k", "Move by line"),
@@ -90,7 +104,7 @@ const KEYS: [(&str, &str); 15] = [
     ("P", "Push, same rule, after confirmation"),
     (
         "Enter",
-        "Show the highlighted repo's commits, or the output of a run",
+        "Open the repo's commits or a run's output, then one commit",
     ),
     (
         "Esc",
@@ -213,6 +227,8 @@ pub fn draw(frame: &mut Frame, app: &App, empty: Option<&Empty>, theme: Theme) {
             body.height.into(),
         );
         show(buffer, body, plain(&lines));
+    } else if app.shows_commit() {
+        show(buffer, body, one_commit(app, body, theme));
     } else if area.width >= TWO_PANES {
         let parts = [
             Constraint::Length(TABLE_WIDTH),
@@ -228,7 +244,9 @@ pub fn draw(frame: &mut Frame, app: &App, empty: Option<&Empty>, theme: Theme) {
     } else {
         match app.screen {
             Screen::Repos => draw_table(buffer, body, app, theme),
-            Screen::Commits => show(buffer, body, right_pane(app, body, theme)),
+            Screen::Commits | Screen::Commit => {
+                show(buffer, body, right_pane(app, body, theme));
+            }
         }
     }
 
@@ -248,13 +266,21 @@ fn hint_for(app: &App) -> &'static str {
     if app.overlay != Overlay::None {
         return HINT_PREPARING;
     }
+    let lists_commits = app.screen == Screen::Commits && !app.output_open;
+    if lists_commits && !app.commits().is_empty() {
+        return if app.running() {
+            HINT_IN_RUN_IN_LIST
+        } else {
+            HINT_IN_LIST
+        };
+    }
     match (app.screen, app.running(), app.output_open) {
         (Screen::Repos, false, false) => HINT,
         (Screen::Repos, false, true) => HINT_WITH_OUTPUT,
-        (Screen::Commits, false, _) => HINT_IN_COMMITS,
+        (Screen::Commits | Screen::Commit, false, _) => HINT_IN_COMMITS,
         (Screen::Repos, true, false) => HINT_IN_RUN,
         (Screen::Repos, true, true) => HINT_IN_RUN_WITH_OUTPUT,
-        (Screen::Commits, true, _) => HINT_IN_RUN_IN_PANE,
+        (Screen::Commits | Screen::Commit, true, _) => HINT_IN_RUN_IN_PANE,
     }
 }
 
@@ -371,6 +397,90 @@ fn wrap_start(line: &str, columns: usize) -> Vec<String> {
     }
 }
 
+/// How many lines of one commit are shown at once in a window of this height.
+pub fn commit_page(rows: u16) -> usize {
+    let taken = STATUS_ROWS + HINT_ROWS + COMMIT_ROWS;
+    rows.saturating_sub(taken).into()
+}
+
+/// One commit: who wrote it and when, its whole message, and its files.
+pub fn commit_lines(detail: &CommitDetail, columns: usize) -> Vec<TextLine> {
+    let mut lines = wrap_whole(&format!("Author: {}", detail.author), columns);
+    lines.extend(wrap_whole(&format!("Date:   {}", detail.date), columns));
+    lines.push(TextLine::Plain(String::new()));
+    if !detail.message.is_empty() {
+        let message = detail.message.iter();
+        lines.extend(message.flat_map(|line| wrap_whole(line.as_str(), columns)));
+        lines.push(TextLine::Plain(String::new()));
+    }
+    lines.push(TextLine::Heading(format!("Files ({})", detail.files.len())));
+    let files = detail.files.iter();
+    lines.extend(files.map(|(kind, path)| {
+        let room = columns.saturating_sub(FILE_KIND_WIDTH);
+        TextLine::Plain(format!("{kind} {}", cut_middle(path.as_str(), room)))
+    }));
+    lines
+}
+
+/// What to show of a commit that could not be read, with git's output.
+pub fn unread_commit_lines(output: &[Clean], columns: usize) -> Vec<TextLine> {
+    let output = output.iter().map(Clean::as_str);
+    let lines = [UNREAD].into_iter().chain(output);
+    lines.flat_map(|line| wrap_whole(line, columns)).collect()
+}
+
+/// What to show of a commit until it is read.
+pub fn awaited_commit_lines() -> Vec<TextLine> {
+    vec![TextLine::Plain(READING.to_owned())]
+}
+
+/// Wrap a line and leave nothing out. Every character has to fit in a row.
+///
+/// Only a piece of it is looked at at a time, because measuring all of a line
+/// of a million characters for each of its rows would take minutes.
+fn wrap_whole(line: &str, columns: usize) -> Vec<TextLine> {
+    if line.is_empty() {
+        // `wrap` gives no row for it.
+        return vec![TextLine::Plain(String::new())];
+    }
+    let mut lines = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let end = rest.char_indices().nth(columns * WRAPPED_AT_ONCE);
+        let piece = end.map_or(rest, |(end, _)| &rest[..end]);
+        let mut rows = wrap(piece, columns, usize::MAX);
+        if piece.len() < rest.len() && rows.len() > 1 {
+            // The next piece may have more to put on this row.
+            rows.pop();
+        }
+        for row in &rows {
+            // `wrap` leaves out one space where it ends a row.
+            let after = &rest[row.len()..];
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        }
+        lines.extend(rows.into_iter().map(TextLine::Plain));
+    }
+    lines
+}
+
+/// The open commit, over the whole width.
+fn one_commit(app: &App, area: Rect, theme: Theme) -> Vec<Line<'static>> {
+    let (Some(status), Some((_, id))) = (app.open_repo(), &app.open_commit) else {
+        return Vec::new();
+    };
+    let columns = usize::from(area.width);
+    let room = columns.saturating_sub(id.as_str().len() + INDENT.len());
+    let label = cut_middle(status.repo.label.as_str(), room);
+    let heading = format!("{label}{INDENT}{}", id.as_str());
+    let page = usize::from(area.height.saturating_sub(COMMIT_ROWS));
+    let (top, text) = (app.detail_scroll, app.detail_lines());
+    let mut lines = vec![Line::styled(heading, title(true))];
+    let in_view = text.iter().skip(top).take(page);
+    lines.extend(in_view.map(|line| line.draw(theme)));
+    lines.extend(place_below(top, page, text.len(), columns));
+    lines
+}
+
 /// The output of a run while that is open, or else the highlighted repo.
 fn right_pane(app: &App, area: Rect, theme: Theme) -> Vec<Line<'static>> {
     if app.output_open {
@@ -388,15 +498,17 @@ fn output(app: &App, area: Rect, theme: Theme) -> Vec<Line<'static>> {
     );
     let total = app.output_lines().count();
     let top = app.output_scroll;
-    let mut lines = vec![Line::styled("Output", title(app.screen == Screen::Commits))];
+    let mut lines = vec![Line::styled("Output", title(app.screen != Screen::Repos))];
     let in_view = app.output_lines().skip(top).take(page);
     lines.extend(in_view.map(|line| line.draw(theme)));
-    if total > page {
-        lines.resize(page + 1, Line::default());
-        let place = format!("{}-{} of {total}", top + 1, (top + page).min(total));
-        lines.push(Line::from(format!("{place:>columns$}")));
-    }
+    lines.extend(place_below(top, page, total, columns));
     lines
+}
+
+/// The place in a text that does not fit, for the row below its page.
+fn place_below(top: usize, page: usize, total: usize, columns: usize) -> Option<Line<'static>> {
+    let place = format!("{}-{} of {total}", top + 1, (top + page).min(total));
+    (total > page).then(|| Line::from(format!("{place:>columns$}")))
 }
 
 /// How many commits are shown at once in a window of this height, if the repo
@@ -712,8 +824,8 @@ mod tests {
     use crate::git::CommitId;
     use crate::remote::RemoteAddr;
     use crate::status::{Operation, sample, sample_blocked};
-    use crate::tui::app::Msg;
-    use crate::tui::app::tests::{app, confirming_with, finish_with, planned, press};
+    use crate::tui::app::tests::{app, confirming_with, detail, finish_with, planned, press};
+    use crate::tui::app::{Effect, Msg};
 
     const PLAIN: Theme = Theme { color: false };
     const COLOR: Theme = Theme { color: true };
@@ -1154,11 +1266,18 @@ mod tests {
     #[test]
     fn the_hint_does_not_offer_enter_where_it_does_nothing() {
         let mut a = demo();
-        for (keys, offered) in [("g", HINT), ("Enter", HINT_IN_COMMITS), ("?", HINT_IN_HELP)] {
-            press(&mut a, keys);
-            let text = text(&screen(&a, 80, 24));
+        let offers = |a: &mut App, keys, offered| {
+            press(a, keys);
+            let text = text(&screen(a, 80, 24));
             assert_eq!(text.lines().last(), Some(offered));
-        }
+        };
+        offers(&mut a, "g", HINT);
+        offers(&mut a, "Enter", HINT_IN_LIST);
+        offers(&mut a, "Enter", HINT_IN_COMMITS);
+        offers(&mut a, "?", HINT_IN_HELP);
+        let mut bare = app(&[sample_blocked("api", 0, Block::NoCommits)]);
+        bare.rows[0].status.recent.clear();
+        offers(&mut bare, "Enter", HINT_IN_COMMITS); // there is no commit to open
     }
 
     #[test]
@@ -1247,6 +1366,7 @@ mod tests {
             confirming_with(&crowded()),
             demo_run(false),
             demo_run(true),
+            demo_commit(),
         ];
         for mut a in apps {
             for keys in ["g", "G", "Enter", "G", "?"] {
@@ -1481,6 +1601,8 @@ mod tests {
             ("Esc", HINT_IN_RUN_IN_PANE),
             ("Esc", HINT_IN_RUN_WITH_OUTPUT),
             ("Esc", HINT_IN_RUN),
+            ("Enter", HINT_IN_RUN_IN_LIST),
+            ("Enter", HINT_IN_RUN_IN_PANE), // one commit
         ] {
             press(&mut a, keys);
             assert_eq!(hint(&a), want, "{keys}");
@@ -1516,5 +1638,171 @@ mod tests {
         for a in [a, demo_question()] {
             assert!(screen_in(&a, 120, 30, PLAIN).content().iter().all(plain));
         }
+    }
+    /// `demo`, with the first commit open. Its message and its files are long.
+    fn demo_commit() -> App {
+        let mut a = demo();
+        resize(&mut a, 80, 24);
+        let effects = press(&mut a, "Enter Enter");
+        let [Effect::ReadCommit { repo, id }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        let mut detail = detail(id, 30);
+        detail.message = [
+            "docs: add pinned reference files",
+            "",
+            "The files were read from the network each time, which failed whenever the network \
+             was down, and nobody noticed that they had changed. Now they are kept here.",
+            "",
+            "Assisted-by: a tool",
+        ]
+        .map(Clean::new)
+        .to_vec();
+        detail.files[1] = ('R', Clean::new("docs/old.md -> docs/reference/new.md"));
+        let deep = format!("{}/last.md", ["deep/folder"; 15].join("/"));
+        detail.files[2] = ('A', Clean::new(&deep));
+        let (repo, id) = (repo.path.clone(), id.clone());
+        a.update(Msg::Detail {
+            repo,
+            id,
+            detail: Ok(detail),
+        });
+        a
+    }
+
+    #[test]
+    fn screens_of_a_commit() {
+        for (w, h) in [(120, 30), (100, 30), (80, 24)] {
+            let mut a = demo_commit();
+            resize(&mut a, w, h);
+            insta::assert_snapshot!(format!("commit_{w}x{h}"), text(&screen(&a, w, h)));
+            press(&mut a, "G");
+            insta::assert_snapshot!(format!("commit_end_{w}x{h}"), text(&screen(&a, w, h)));
+        }
+    }
+
+    #[test]
+    fn a_commit_that_is_not_there_yet_or_cannot_be_read() {
+        let mut a = demo();
+        let effects = press(&mut a, "Enter Enter");
+        let [Effect::ReadCommit { repo, id }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        let title = format!("api  {}\n", id.as_str());
+        for (w, h) in [(120, 30), (80, 24)] {
+            resize(&mut a, w, h);
+            let waiting = text(&screen(&a, w, h));
+            assert!(waiting.starts_with(&title) && waiting.contains("\nReading this commit.\n"));
+        }
+        let (repo, id) = (repo.path.clone(), id.clone());
+        let detail = Err(vec![Clean::new("fatal: bad object"), Clean::new("more")]);
+        a.update(Msg::Detail { repo, id, detail });
+        let failed = text(&screen(&a, 80, 24));
+        assert!(failed.starts_with(&title));
+        assert!(
+            failed.contains("\nCould not read this commit.\nfatal: bad object\nmore\n"),
+            "{failed}"
+        );
+        assert!(!failed.contains("Reading"));
+    }
+
+    #[test]
+    fn nothing_of_a_commit_is_out_of_reach() {
+        const LONG: usize = 200_000;
+        let mut a = demo();
+        let effects = press(&mut a, "Enter Enter");
+        let [Effect::ReadCommit { repo, id }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        let mut long = detail(id, 5000);
+        let words: Vec<_> = (0..2000).map(|n| format!("word{n}")).collect();
+        long.author = Clean::new(&"n".repeat(300));
+        long.message = vec![
+            Clean::new(&"x".repeat(LONG)),
+            Clean::new(&words.join(" ")),
+            Clean::new(&"\u{65e5}".repeat(2000)),
+            Clean::new(&"\u{301}".repeat(5000)),
+        ];
+        let (repo, id) = (repo.path.clone(), id.clone());
+        a.update(Msg::Detail {
+            repo,
+            id,
+            detail: Ok(long),
+        });
+        for (w, h) in [(80, 24), (100, 30), (300, 100)] {
+            resize(&mut a, w, h);
+            let lines: Vec<_> = a.detail_lines().iter().map(TextLine::as_str).collect();
+            assert!(lines.iter().all(|line| width(line) <= w.into()));
+            let whole = lines.concat();
+            assert_eq!(whole.matches('x').count(), LONG);
+            assert_eq!(whole.matches('\u{65e5}').count(), 2000);
+            assert_eq!(whole.matches('\u{301}').count(), 5000);
+            let all_words = lines.join(" ");
+            assert!(words.iter().all(|word| all_words.contains(word)));
+            press(&mut a, "G");
+            let end = text(&screen(&a, w, h));
+            assert!(end.contains("M src/4999.rs\n"), "{end}");
+            let total = a.detail_lines().len();
+            assert!(end.contains(&format!("-{total} of {total}\n")), "{end}");
+        }
+    }
+
+    #[test]
+    fn an_empty_commit_says_that_it_changed_no_file() {
+        let mut a = app(&[sample("api", 1, 0)]);
+        let effects = press(&mut a, "Enter Enter");
+        let [Effect::ReadCommit { repo, id }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        let mut none = detail(id, 0);
+        none.message.clear();
+        let (repo, id) = (repo.path.clone(), id.clone());
+        a.update(Msg::Detail {
+            repo,
+            id,
+            detail: Ok(none),
+        });
+        let lines: Vec<_> = a.detail_lines().iter().map(TextLine::as_str).collect();
+        assert_eq!(
+            lines,
+            [
+                "Author: Example",
+                "Date:   2026-12-28 10:00:00 +0100",
+                "",
+                "Files (0)"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_opens_over_a_commit_covers_it() {
+        let mut a = demo_commit();
+        resize(&mut a, 120, 30);
+        let commit = text(&screen(&a, 120, 30));
+        assert!(!commit.contains("Repo ") && !commit.contains(" | \n"));
+        press(&mut a, "?");
+        assert!(text(&screen(&a, 120, 30)).starts_with("Keys\n"));
+        press(&mut a, "?");
+        let statuses: Vec<_> = a.rows.iter().map(|row| row.status.clone()).collect();
+        let effects = press(&mut a, "P");
+        assert_eq!(
+            text(&screen(&a, 120, 30)).lines().next(),
+            commit.lines().next()
+        );
+        planned(&mut a, &effects, &statuses);
+        assert!(text(&screen(&a, 120, 30)).starts_with("Push "));
+        a.arm();
+        press(&mut a, "y");
+        let output = text(&screen(&a, 120, 30));
+        assert!(
+            output.contains("| Output\n") && output.contains("Repo "),
+            "{output}"
+        );
+        resize(&mut a, 80, 24);
+        assert!(text(&screen(&a, 80, 24)).starts_with("Output\n"));
+        press(&mut a, "Esc");
+        resize(&mut a, 120, 30);
+        let again = text(&screen(&a, 120, 30));
+        assert_eq!(again.lines().next(), commit.lines().next());
     }
 }

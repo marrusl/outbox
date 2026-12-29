@@ -10,12 +10,13 @@ use std::time::Duration;
 use outbox::batch::{BatchEvent, Job, Outcome, Report};
 use outbox::config::Source;
 use outbox::fetch::Seen;
+use outbox::git::CommitId;
 use outbox::push::{PushPlan, Shown, push};
 use outbox::status::{RepoStatus, read, read_if_changed};
 use outbox::tui::app::{App, Effect, Msg};
 use outbox::tui::worker::Worker;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use support::{World, behind, listing_git, repo_at, tripwire};
+use support::{World, behind, listing_git, repo_at, scripted_git, tripwire};
 
 /// How long an answer may take.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
@@ -636,4 +637,47 @@ fn quitting_during_a_pass_still_ends_it() {
             Msg::PassDone { config_error: None }
         ]
     ));
+}
+
+#[test]
+fn a_commit_is_read_and_always_answered() {
+    let w = World::new();
+    let r = w.repo("api");
+    let id = w.commit(&r, "two");
+    let gone = CommitId::parse(&"0".repeat(40)).unwrap();
+    let ask = |id: &CommitId| Effect::ReadCommit {
+        repo: repo_at(&r),
+        id: id.clone(),
+    };
+    let answer = |rx: &Receiver<Msg>, asked: &CommitId| {
+        let Ok(Msg::Detail { repo, id, detail }) = rx.recv_timeout(ANSWER_WAIT) else {
+            panic!("no answer");
+        };
+        assert_eq!((repo.as_path(), &id), (r.as_path(), asked));
+        detail
+    };
+    let (mut one, rx) = worker(&w);
+    one.perform(ask(&id));
+    let detail = answer(&rx, &id).unwrap();
+    assert_eq!(
+        (detail.id.clone(), detail.message[0].as_str()),
+        (id.clone(), "two")
+    );
+    one.perform(ask(&gone));
+    assert!(!answer(&rx, &gone).unwrap_err().is_empty());
+
+    // A read that hangs ends when the view quits, and does not hold it up.
+    let runs = w.path().join("runs");
+    let hang = format!("echo x >{}; exec sleep 60", runs.display());
+    let (git, _) = scripted_git(&w, &hang);
+    let source = Source {
+        path: w.path().join("config.toml"),
+        home: w.path().join("home"),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut stuck = Worker::new(git, source, tx);
+    stuck.perform(ask(&id));
+    wait_for_file(&runs);
+    drop(stuck);
+    assert!(answer(&rx, &id).is_err());
 }

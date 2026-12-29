@@ -45,6 +45,28 @@ const SHALLOW_MARK: &str = "grafted";
 /// Id, subject and tags, each ended by a NUL.
 const LOG_FORMAT: &str = "--format=%H%x00%s%x00%D";
 const LOG_FIELDS: usize = 3;
+/// Prints one commit with the files it changed. The commit's id follows, and `--`.
+/// Most options override a setting of the person's git that could leave files
+/// out, show them in another order or make git fail.
+const SHOW: [&str; 11] = [
+    "show",
+    "-z",
+    "--encoding=UTF-8",
+    "--no-show-signature",
+    // Not `-m`, whose meaning `log.diffMerges` can change.
+    "--diff-merges=first-parent",
+    "--root",
+    "-M",
+    // Git's own default, for `diff.renameLimit`.
+    "-l1000",
+    // No file with an order, for `diff.orderFile`.
+    "-O/dev/null",
+    "--ignore-submodules=none",
+    "--name-status",
+];
+/// Author, date and message, each ended by a NUL.
+const SHOW_FORMAT: [&str; 2] = ["--format=%an%x00%ad%x00%B%x00", "--date=iso"];
+const SHOW_FIELDS: usize = 3;
 /// Upstream, push destination, the upstream's remote, and its name there.
 const TRACKING_FORMAT: &str =
     "--format=%(upstream)%00%(push)%00%(upstream:remotename)%00%(upstream:remoteref)";
@@ -73,6 +95,22 @@ pub struct Commit {
     pub subject: Clean,
     /// The names of the tags on it.
     pub tags: Vec<Clean>,
+}
+
+/// One commit in full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDetail {
+    /// Its full id.
+    pub id: CommitId,
+    /// Who wrote it.
+    pub author: Clean,
+    /// When it was written, with the time zone of its author.
+    pub date: Clean,
+    /// The lines of its message. Empty if it has none.
+    pub message: Vec<Clean>,
+    /// The files it changed, each with git's letter for the kind of change. A
+    /// rename shows `old -> new`. A merge is compared with its first parent.
+    pub files: Vec<(char, Clean)>,
 }
 
 /// Something git started and has not finished.
@@ -462,6 +500,13 @@ pub fn read_if_changed_within(
     Some(reader.read(repo, look))
 }
 
+/// Read one commit from local data. The error is git's output, and never empty.
+pub fn commit_detail(git: &Git, repo: &Repo, id: &CommitId) -> Result<CommitDetail, Vec<Clean>> {
+    let reader = Reader::new(git, repo, READ_LIMIT);
+    let detail = reader.detail(id);
+    detail.map_err(|ReadError(lines)| lines)
+}
+
 /// Why a read ended early, in lines for `Block::ReadFailed`.
 #[derive(Debug, PartialEq, Eq)]
 struct ReadError(Vec<Clean>);
@@ -803,6 +848,12 @@ impl<'a> Reader<'a> {
         parse_log(&self.output(&args)?).ok_or_else(|| ReadError::unexpected("log"))
     }
 
+    fn detail(&self, id: &CommitId) -> Result<CommitDetail, ReadError> {
+        // The `--` for the same reason as in `log`.
+        let args = [&SHOW[..], &SHOW_FORMAT, &[id.as_str(), "--"]].concat();
+        parse_detail(id, &self.output(&args)?).ok_or_else(|| ReadError::unexpected("show"))
+    }
+
     /// What git has not finished here, by the files it leaves.
     fn operation(&self) -> Result<Option<Operation>, ReadError> {
         let git_dir = self.dir.join(".git");
@@ -944,6 +995,39 @@ fn parse_log(out: &[u8]) -> Option<Vec<Commit>> {
         })
     });
     commits.collect()
+}
+
+/// Reads the commit printed by `SHOW`. None if any of it is not of that form.
+fn parse_detail(id: &CommitId, out: &[u8]) -> Option<CommitDetail> {
+    let mut fields = out.splitn(SHOW_FIELDS + 1, |&b| b == 0);
+    let (author, date, message) = (fields.next()?, fields.next()?, fields.next()?);
+    // A NUL ends the commit. Files, if any, come after a newline.
+    let mut files = Vec::new();
+    let rest = fields.next()?.strip_prefix(b"\0")?;
+    if !rest.is_empty() {
+        let rest = rest.strip_prefix(b"\n")?.strip_suffix(b"\0")?;
+        let mut parts = rest.split(|&b| b == 0);
+        while let Some(kind) = parts.next() {
+            // For a rename or a copy, a number follows the letter.
+            let kind = char::from(*kind.first()?);
+            let mut path = String::from_utf8_lossy(parts.next()?).into_owned();
+            if matches!(kind, 'R' | 'C') {
+                path = format!("{path} -> {}", String::from_utf8_lossy(parts.next()?));
+            }
+            files.push((
+                kind.is_ascii_uppercase().then_some(kind)?,
+                Clean::new(&path),
+            ));
+        }
+    }
+    let text = |field| Clean::new(&String::from_utf8_lossy(field));
+    Some(CommitDetail {
+        id: id.clone(),
+        author: text(author),
+        date: text(date),
+        message: Clean::lines(message),
+        files,
+    })
 }
 
 /// Reads the tags git lists next to a commit. No ref name holds a space, so
@@ -1154,6 +1238,31 @@ mod tests {
             format!("{ID}\0one\0refs/heads/main\0"),
         ] {
             assert_eq!(parse_log(out.as_bytes()), None, "{out:?}");
+        }
+    }
+    #[test]
+    fn show_output_of_another_form_is_refused() {
+        let id = CommitId::parse(ID).unwrap();
+        let read = |rest: &str| parse_detail(&id, format!("me\0now\0{rest}").as_bytes());
+        let detail = read("one\n\ntwo\n\0\0\nM\0a\0R100\0b\0c\0C75\0d\0e\0").unwrap();
+        let files = detail.files.iter();
+        let files: Vec<_> = files.map(|(kind, path)| (*kind, path.as_str())).collect();
+        assert_eq!(files, [('M', "a"), ('R', "b -> c"), ('C', "d -> e")]);
+        assert_eq!(detail.message.len(), 3);
+        assert_eq!(read("\0\0").map(|detail| detail.files), Some(vec![]));
+        for rest in [
+            "",
+            "one",
+            "one\0",
+            "one\0\0M\0a\0",
+            "one\0\0\n",
+            "one\0\0\nM\0a",
+            "one\0\0\nM\0",
+            "one\0\0\nR100\0a\0",
+            "one\0\0\n:100644\0a\0",
+            "one\0\0\n\0a\0",
+        ] {
+            assert_eq!(read(rest), None, "{rest:?}");
         }
     }
 }

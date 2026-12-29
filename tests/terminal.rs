@@ -800,3 +800,28 @@ fn shows_new_commits_without_a_key_and_then_goes_quiet() {
     t.send("q");
     assert_eq!(t.exit_code(), 0);
 }
+
+#[test]
+fn opens_a_commit_in_full_and_goes_back_step_by_step() {
+    let w = World::new();
+    let r = w.repo("api");
+    std::fs::write(r.join("new file"), "").unwrap();
+    w.sh(&r, &["add", "."]);
+    w.sh(&r, &["commit", "-qm", "subject\n\nwhy \x1b[2Jit changed"]);
+    let mut t = open(&w, &[]);
+    t.wait_screen("To push (1)");
+    t.send("\r\r");
+    t.wait_screen("A new file");
+    let shown = t.screen().contents();
+    assert!(
+        shown.contains("why [2Jit changed") && !shown.contains("Repo "),
+        "{shown}"
+    );
+    t.send("q");
+    t.wait_screen("To push (1)");
+    // Back in the list, then in the table, and only then out.
+    t.send("q");
+    t.send("q");
+    assert_eq!(t.exit_code(), 0);
+    assert_restored(&t);
+}

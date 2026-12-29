@@ -6,7 +6,8 @@ finds the repos on its own. It runs on macOS and Fedora.
 
 It is at an early stage. The plain commands and the first-run setup work. On its
 own, `outbox` opens a full screen view that fetches, shows your repos and their
-commits, and pushes or pulls the ones you select. `?` lists its keys.
+commits, and pushes or pulls the ones you select. Enter on a commit opens it in
+full, with its message and a list of the files it changed. `?` lists its keys.
 
 Leave that view open, and it updates the status of your repos every few seconds
 from local data. That contacts no remote: only opening the view or pressing `r`,

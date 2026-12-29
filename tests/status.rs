@@ -2,13 +2,15 @@
 
 mod support;
 
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use outbox::discover::Repo;
-use outbox::git::{Git, Stop};
+use outbox::git::{CommitId, Git, Stop};
 use outbox::remote::RemoteAddr;
-use outbox::status::{Block, RepoStatus, read, read_if_changed, read_within};
+use outbox::status::{
+    Block, CommitDetail, RepoStatus, commit_detail, read, read_if_changed, read_within,
+};
 use outbox::text::Clean;
 use support::{World, counting_git, repo_at, scripted_git, tripwire};
 
@@ -979,4 +981,332 @@ fn an_agent_that_holds_the_index_does_not_disturb_the_check() {
     std::fs::write(&lock, "").unwrap();
     assert_eq!(read_if_changed(&w.git(), &repo_at(&r), seen), None);
     assert!(lock.exists());
+}
+
+fn head(w: &World, repo: &Path) -> CommitId {
+    CommitId::parse(&w.sh(repo, &["rev-parse", "HEAD"])).unwrap()
+}
+
+/// The newest commit in full.
+fn whole(w: &World, repo: &Path) -> CommitDetail {
+    commit_detail(&w.git(), &repo_at(repo), &head(w, repo)).unwrap()
+}
+
+/// The files of a commit, as "A path".
+fn files(detail: &CommitDetail) -> Vec<String> {
+    let files = detail.files.iter();
+    files.map(|(kind, path)| format!("{kind} {path}")).collect()
+}
+
+fn message(detail: &CommitDetail) -> Vec<&str> {
+    detail.message.iter().map(Clean::as_str).collect()
+}
+
+#[test]
+fn reads_a_whole_commit() {
+    let w = World::new();
+    let r = w.repo("api");
+    std::fs::write(r.join("a"), "text\n".repeat(20)).unwrap();
+    w.sh(&r, &["add", "."]);
+    w.sh(&r, &["commit", "-qm", "add a"]);
+    w.sh(&r, &["mv", "a", "b"]);
+    std::fs::write(r.join("odd\nname"), "").unwrap();
+    w.sh(&r, &["add", "."]);
+    w.sh(
+        &r,
+        &[
+            "commit",
+            "-qm",
+            "subject\n\nbody \x1b[31mline\nAssisted-by: T (M)",
+        ],
+    );
+    let id = CommitId::parse(&w.sh(&r, &["rev-parse", "HEAD"])).unwrap();
+    let d = commit_detail(&w.git(), &repo_at(&r), &id).unwrap();
+    assert_eq!(
+        d.message.iter().map(Clean::as_str).collect::<Vec<_>>(),
+        ["subject", "", "body [31mline", "Assisted-by: T (M)"]
+    );
+    assert_eq!(
+        d.files,
+        [('R', Clean::new("a -> b")), ('A', Clean::new("odd name"))]
+    );
+    assert_eq!((d.id, d.author.as_str()), (id, "Example"));
+    let date = w.sh(&r, &["show", "-s", "--format=%ad", "--date=iso", "HEAD"]);
+    assert_eq!(d.date.as_str(), date);
+    let gone = CommitId::parse(&"0".repeat(40)).unwrap();
+    assert!(
+        !commit_detail(&w.git(), &repo_at(&r), &gone)
+            .unwrap_err()
+            .is_empty()
+    );
+}
+
+/// Merge a branch that adds `theirs` into a main that added `ours`.
+fn merge(w: &World, repo: &Path) {
+    let add = |name: &str| {
+        std::fs::write(repo.join(name), name).unwrap();
+        w.sh(repo, &["add", name]);
+        w.sh(repo, &["commit", "-qm", name]);
+    };
+    w.sh(repo, &["switch", "-qc", "side"]);
+    add("theirs");
+    w.sh(repo, &["switch", "-q", "main"]);
+    add("ours");
+    w.sh(repo, &["merge", "-q", "-m", "merge side", "side"]);
+}
+
+#[test]
+fn a_merge_commit_lists_what_it_changed_on_its_first_parent() {
+    let w = World::new();
+    let r = w.repo("api");
+    merge(&w, &r);
+    let d = whole(&w, &r);
+    assert_eq!(
+        (message(&d), files(&d)),
+        (vec!["merge side"], vec!["A theirs".to_owned()])
+    );
+}
+
+#[test]
+fn the_first_commit_lists_its_files() {
+    let w = World::new();
+    let d = whole(&w, &w.repo("api"));
+    assert_eq!(
+        (message(&d), files(&d)),
+        (vec!["one"], vec!["A base".to_owned()])
+    );
+}
+
+#[test]
+fn commits_with_odd_messages_are_read() {
+    let w = World::new();
+    let r = w.repo("api");
+    let none = [
+        "commit",
+        "-q",
+        "--allow-empty",
+        "--allow-empty-message",
+        "-m",
+        "",
+    ];
+    w.sh(&r, &none);
+    let d = whole(&w, &r);
+    assert!(d.message.is_empty() && d.files.is_empty(), "{d:?}");
+    // Marked as Latin-1, then as something git cannot convert.
+    let long = "x".repeat(200_000);
+    std::fs::write(w.path().join("long"), &long).unwrap();
+    std::fs::write(w.path().join("latin"), b"caf\xe9\n").unwrap();
+    for (settings, file, want) in [
+        ("i18n.commitEncoding=ISO-8859-1", "latin", "caf\u{e9}"),
+        ("i18n.commitEncoding=unknown", "latin", "caf\u{fffd}"),
+        ("i18n.commitEncoding=UTF-8", "long", long.as_str()),
+    ] {
+        let file = w.path().join(file);
+        let commit = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-F",
+            file.to_str().unwrap(),
+        ];
+        w.sh(&r, &[&["-c", settings], &commit[..]].concat());
+        assert_eq!(message(&whole(&w, &r)), [want], "{settings}");
+    }
+}
+
+#[test]
+fn every_kind_of_change_is_listed() {
+    let w = World::new();
+    let r = w.repo("api");
+    for name in ["copied", "gone", "kind"] {
+        std::fs::write(r.join(name), format!("{name}\n").repeat(20)).unwrap();
+    }
+    w.sh(&r, &["add", "."]);
+    w.sh(&r, &["commit", "-qm", "two"]);
+    std::fs::copy(r.join("copied"), r.join("copy")).unwrap();
+    std::fs::remove_file(r.join("gone")).unwrap();
+    std::fs::remove_file(r.join("kind")).unwrap();
+    std::os::unix::fs::symlink("base", r.join("kind")).unwrap();
+    std::fs::write(r.join("base"), "changed\n").unwrap();
+    std::fs::write(r.join("\u{65e5} \x1b[2J\t\u{202e}x"), "wide").unwrap();
+    w.sh(&r, &["add", "-A"]);
+    // Through git, because macOS allows no file name that is not UTF-8.
+    let blob = w.sh(&r, &["rev-parse", "HEAD:base"]);
+    let script = format!("!printf '100644 {blob}\\tz\\377\\n' | git update-index --index-info");
+    w.sh(&r, &["-c", &format!("alias.odd={script}"), "odd"]);
+    w.sh(&r, &["commit", "-qm", "three"]);
+    // Git looks for a copy only if asked, so it is a new file here.
+    assert_eq!(
+        files(&whole(&w, &r)),
+        [
+            "M base",
+            "A copy",
+            "D gone",
+            "T kind",
+            "A z\u{fffd}",
+            "A \u{65e5} [2J x"
+        ]
+    );
+}
+
+#[test]
+fn a_commit_of_thousands_of_files_is_read_whole() {
+    const FILES: usize = 5000;
+    let w = World::new();
+    let r = w.repo("api");
+    std::fs::create_dir(r.join("many")).unwrap();
+    for n in 0..FILES {
+        std::fs::write(r.join(format!("many/{n:04}")), n.to_string()).unwrap();
+    }
+    w.sh(&r, &["add", "."]);
+    w.sh(&r, &["commit", "-qm", "many"]);
+    let files = files(&whole(&w, &r));
+    assert_eq!(
+        (files.len(), files[FILES - 1].as_str()),
+        (FILES, "A many/4999")
+    );
+}
+
+#[test]
+fn settings_do_not_change_a_commit() {
+    let w = World::new();
+    let r = w.repo("api");
+    merge(&w, &r);
+    let merged = head(&w, &r);
+    let first = CommitId::parse(&w.sh(&r, &["rev-list", "--max-parents=0", "HEAD"])).unwrap();
+    // Renames with changes, more than the limit set below, and a submodule.
+    for n in 0..5 {
+        std::fs::write(r.join(format!("a{n}")), format!("line {n}\n").repeat(50)).unwrap();
+    }
+    w.sh(&r, &["add", "."]);
+    w.sh(&r, &["commit", "-qm", "files"]);
+    for n in 0..5 {
+        std::fs::remove_file(r.join(format!("a{n}"))).unwrap();
+        let text = format!("line {n}\n").repeat(50) + "more\n";
+        std::fs::write(r.join(format!("b{n}")), text).unwrap();
+    }
+    w.sh(&r, &["add", "-A"]);
+    let module = format!("160000,{},module", merged.as_str());
+    w.sh(&r, &["update-index", "--add", "--cacheinfo", &module]);
+    w.sh(&r, &["commit", "-qm", "caf\u{e9}"]);
+    w.sh(&r, &["notes", "add", "-m", "a note"]);
+    let commits = [first, merged, head(&w, &r)];
+    let read = || {
+        commits
+            .each_ref()
+            .map(|id| commit_detail(&w.git(), &repo_at(&r), id))
+    };
+    let before = read();
+    let renames = &before[2].as_ref().unwrap().files;
+    assert_eq!(renames.iter().filter(|(kind, _)| *kind == 'R').count(), 5);
+
+    let mailmap = w.path().join("mailmap");
+    std::fs::write(&mailmap, "Other <example@example.invalid>\n").unwrap();
+    let order = w.path().join("order");
+    std::fs::write(&order, "module\nb3\n").unwrap();
+    std::fs::write(r.join(".git/info/attributes"), "* diff=odd\n").unwrap();
+    let (mailmap, order) = (mailmap.to_str().unwrap(), order.to_str().unwrap());
+    let mut wrong = Vec::new();
+    for (key, value) in [
+        ("log.showSignature", "true"),
+        ("log.showRoot", "false"),
+        ("log.mailmap", "true"),
+        ("mailmap.file", mailmap),
+        ("log.date", "relative"),
+        ("log.decorate", "full"),
+        ("log.follow", "true"),
+        ("log.diffMerges", "off"),
+        ("log.diffMerges", "combined"),
+        ("log.diffMerges", "remerge"),
+        ("format.pretty", "oneline"),
+        ("notes.displayRef", "*"),
+        ("core.quotePath", "true"),
+        ("color.ui", "always"),
+        ("i18n.logOutputEncoding", "ISO-8859-1"),
+        ("diff.renames", "false"),
+        ("diff.renames", "copies"),
+        ("diff.renameLimit", "1"),
+        ("diff.orderFile", order),
+        ("diff.orderFile", "/nonexistent/order"),
+        ("diff.ignoreSubmodules", "all"),
+        ("diff.submodule", "log"),
+        ("diff.noPrefix", "true"),
+        ("diff.relative", "true"),
+        ("diff.external", "false"),
+        ("diff.odd.command", "false"),
+        ("diff.odd.textconv", "false"),
+    ] {
+        w.sh(&r, &["config", "--global", key, value]);
+        if read() != before {
+            wrong.push(format!("{key}={value}"));
+        }
+        w.sh(&r, &["config", "--global", "--unset", key]);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Every file and folder below this one, with its time and content.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, SystemTime, Option<Vec<u8>>)> {
+    let (mut found, mut folders) = (Vec::new(), vec![dir.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            let (path, metadata) = (entry.path(), entry.metadata().unwrap());
+            let content = metadata.is_file().then(|| std::fs::read(&path).unwrap());
+            if metadata.is_dir() {
+                folders.push(path.clone());
+            }
+            found.push((path, metadata.modified().unwrap(), content));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn reading_a_commit_contacts_no_remote_and_writes_nothing() {
+    let w = World::new();
+    let r = w.repo("api");
+    merge(&w, &r);
+    let contacts = tripwire(&w, &r);
+    let before = snapshot(&r);
+    whole(&w, &r);
+    assert_eq!((contacts(), snapshot(&r) == before), (0, true));
+
+    // A partial clone, where telling a rename from a new file needs both files.
+    std::fs::remove_file(r.join("base")).unwrap();
+    std::fs::write(r.join("renamed"), "base\n\n").unwrap();
+    w.sh(&r, &["add", "-A"]);
+    w.sh(&r, &["commit", "-qm", "rename"]);
+    w.sh(&r, &["push", "-q"]);
+    contacts();
+    let remote = w.path().join("remotes/example/api.git");
+    w.sh(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    let partial = w.path().join("partial");
+    let url = format!("file://{}", remote.display());
+    let clone = ["clone", "-q", "--no-checkout", "--filter=blob:none", &url];
+    w.sh(
+        &w.path(),
+        &[&clone[..], &[partial.to_str().unwrap()]].concat(),
+    );
+    // The option and `GIT_NO_LAZY_FETCH` both came with git 2.45.
+    let version = w.git().run(&r, &["--no-lazy-fetch", "version"], None);
+    if !version.unwrap().ok() {
+        eprintln!("skipped: this git is older than 2.45 and ignores GIT_NO_LAZY_FETCH");
+        return;
+    }
+    let contacts = tripwire(&w, &partial);
+    let before = snapshot(&partial);
+    let id = head(&w, &partial);
+    let failed = commit_detail(&w.git(), &repo_at(&partial), &id).unwrap_err();
+    assert!(!failed.is_empty());
+    assert_eq!((contacts(), snapshot(&partial) == before), (0, true));
+}
+
+#[test]
+fn a_file_named_like_the_commit_does_not_confuse_the_read() {
+    let w = World::new();
+    let r = w.repo("api");
+    let id = head(&w, &r);
+    std::fs::write(r.join(id.as_str()), "").unwrap();
+    assert_eq!(files(&whole(&w, &r)), ["A base"]);
 }

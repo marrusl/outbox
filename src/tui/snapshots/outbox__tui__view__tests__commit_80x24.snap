@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(&a, w, h))"
+---
+api  1e389fc000000000000000000000000000000000
+Author: Example
+Date:   2026-12-28 10:00:00 +0100
+
+docs: add pinned reference files
+
+The files were read from the network each time, which failed whenever the
+network was down, and nobody noticed that they had changed. Now they are kept
+here.
+
+Assisted-by: a tool
+
+Files (30)
+M src/0.rs
+R docs/old.md -> docs/reference/new.md
+A deep/folder/deep/folder/deep/folder/dee~folder/deep/folder/deep/folder/last.md
+M src/3.rs
+M src/4.rs
+M src/5.rs
+M src/6.rs
+                                                                      1-19 of 42
+
+4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
+space select | a all | p pull | P push | esc back | o GitHub | ? help

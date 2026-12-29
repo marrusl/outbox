@@ -10,10 +10,10 @@ use crate::cli::short_path;
 use crate::config::{Config, Source};
 use crate::discover::{Repo, apply_push_rules, discover};
 use crate::fetch::{Seen, fetch_all, read_all, read_each};
-use crate::git::{Git, Stop};
+use crate::git::{CommitId, Git, Stop};
 use crate::platform::open_page;
 use crate::push::{PushPlan, Shown};
-use crate::status::{Block, READ_LIMIT, RepoStatus};
+use crate::status::{Block, READ_LIMIT, RepoStatus, commit_detail};
 use crate::text::Clean;
 use crate::tui::app::{Effect, Msg};
 use crate::tui::view::Empty;
@@ -88,6 +88,20 @@ impl Worker {
                 if let Err(error) = started {
                     let plan = unread_plan(&asked, &error);
                     send(&self.tx, Msg::Planned { ticket, plan });
+                }
+            }
+            Effect::ReadCommit { repo, id } => {
+                let git = self.git.clone();
+                let asked = (repo.clone(), id.clone());
+                let started = start(move || {
+                    let detail = commit_detail(&git, &repo, &id);
+                    let repo = repo.path;
+                    send(&tx, Msg::Detail { repo, id, detail });
+                });
+                // Without an answer the view would say for ever that it reads.
+                if let Err(error) = started {
+                    let (repo, id) = asked;
+                    send(&self.tx, detail_not_read(&repo, &id, &error));
                 }
             }
             Effect::Run(jobs) => {
@@ -193,6 +207,15 @@ fn pass_not_started(error: &io::Error) -> Msg {
     }
 }
 
+/// The answer to `ReadCommit`, when it could not be started.
+fn detail_not_read(repo: &Repo, id: &CommitId, error: &io::Error) -> Msg {
+    Msg::Detail {
+        repo: repo.path.clone(),
+        id: id.clone(),
+        detail: Err(vec![no_thread(error)]),
+    }
+}
+
 /// What to name if this config leads to no repos.
 fn where_searched(config: &Config, source: &Source) -> Empty {
     let short = |path: &Path| PathBuf::from(short_path(path, &source.home).as_str());
@@ -257,6 +280,13 @@ mod tests {
         assert!(
             matches!(pass, Msg::PassDone { config_error: Some(text) } if text.as_str() == line)
         );
+        let id = sample("api", 1, 0).unpushed[0].id.clone();
+        let detail = detail_not_read(&repos[0], &id, &error);
+        assert!(matches!(
+            detail,
+            Msg::Detail { repo, id: of, detail: Err(lines) }
+                if repo == repos[0].path && of == id && lines == [Clean::new(line)]
+        ));
         let (tx, rx) = mpsc::channel();
         not_started(repos, &error, &tx);
         drop(tx);

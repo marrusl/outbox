@@ -14,9 +14,10 @@ use crate::batch::{BatchEvent, Job, Outcome, Report};
 use crate::cli::{in_total, place, sort, total};
 use crate::discover::Repo;
 use crate::fetch::Seen;
+use crate::git::CommitId;
 use crate::push::{PushPlan, REFRESH_TO_SEE, Shown};
 use crate::remote::PageUrl;
-use crate::status::{Block, Commit, RepoStatus, counted};
+use crate::status::{Block, Commit, CommitDetail, RepoStatus, counted};
 use crate::text::Clean;
 use crate::tui::refresh::{OLD, RECHECK, RESORT, age};
 use crate::tui::view::{self, Empty, TextLine};
@@ -24,6 +25,7 @@ use crate::tui::view::{self, Empty, TextLine};
 /// `REFRESH_TO_SEE`, with the key that does it here.
 const PRESS_R_TO_SEE: &str = "The remote has commits that are not here. Press r to see them.";
 const ALREADY_REFRESHING: &str = "Already refreshing.";
+const UNLISTED: &str = "This commit is no longer in the list.";
 
 /// What has the focus. With one pane, also what is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum Screen {
     Repos,
     /// The highlighted repo's commits.
     Commits,
+    /// One of them in full, over the whole width.
+    Commit,
 }
 
 /// What is in front of everything else.
@@ -176,6 +180,15 @@ pub enum Msg {
         /// What is wrong with the config.
         why: Clean,
     },
+    /// The answer to `Effect::ReadCommit`.
+    Detail {
+        /// The path of the repo it is in.
+        repo: PathBuf,
+        /// The commit that was asked for.
+        id: CommitId,
+        /// The commit, or git's output if it could not be read.
+        detail: Result<CommitDetail, Vec<Clean>>,
+    },
     /// A run got further.
     Batch(BatchEvent),
     /// A run is over. Every job has been reported.
@@ -212,6 +225,13 @@ pub enum Effect {
         repos: Vec<Repo>,
         /// The commits that the table listed.
         shown: Shown,
+    },
+    /// Read one commit in full. `Msg::Detail` answers.
+    ReadCommit {
+        /// The repo it is in.
+        repo: Repo,
+        /// The commit.
+        id: CommitId,
     },
     /// Push or pull these, one at a time.
     Run(Vec<Job>),
@@ -268,6 +288,18 @@ pub struct App {
     /// The first commit shown. It moves only to keep the highlight in view and
     /// the page full.
     pub commit_top: usize,
+    /// The repo and id of the commit that is open in full. Set as long as
+    /// `screen` is `Commit`. The highlight in the list can move away from it.
+    pub open_commit: Option<(PathBuf, CommitId)>,
+    /// That commit, once it is read.
+    pub detail: Option<CommitDetail>,
+    /// The first line shown of it.
+    pub detail_scroll: usize,
+    /// Git's output, if it could not be read.
+    detail_error: Option<Vec<Clean>>,
+    /// What is shown of the open commit, wrapped for the window. Kept, because a
+    /// commit can have thousands of files.
+    detail_lines: Vec<TextLine>,
     /// Whether the list of keys is open.
     pub help: bool,
     /// What covers the rest.
@@ -331,6 +363,11 @@ impl App {
             screen: Screen::Repos,
             commit_cursor: 0,
             commit_top: 0,
+            open_commit: None,
+            detail: None,
+            detail_scroll: 0,
+            detail_error: None,
+            detail_lines: Vec::new(),
             help: false,
             overlay: Overlay::None,
             output: Vec::new(),
@@ -368,12 +405,15 @@ impl App {
     /// A window that is too small hides an open question, so that counts as new
     /// once it can be seen again.
     pub fn set_window(&mut self, columns: u16, rows: u16) {
-        let output_columns = view::output_columns(self.window.0);
+        let before = self.window.0;
         // Not for the same size again, which waking the key reader reports.
         self.changed |= self.window != (columns, rows);
         self.window = (columns, rows);
-        if view::output_columns(columns) != output_columns {
+        if view::output_columns(columns) != view::output_columns(before) {
             self.wrap_output();
+        }
+        if columns != before {
+            self.wrap_detail();
         }
         if self.too_small()
             && let Overlay::Confirm { armed, .. } = &mut self.overlay
@@ -470,6 +510,7 @@ impl App {
                     self.load_error = Some(why);
                 }
             }
+            Msg::Detail { repo, id, detail } => self.detail_read(repo, id, detail),
             Msg::Batch(BatchEvent::Started(path)) => self.started(&path),
             Msg::Batch(BatchEvent::Finished(report)) => self.finished(report),
             Msg::BatchDone => self.batch_done(),
@@ -674,12 +715,32 @@ impl App {
 
     /// The right pane's commits in order: to push, to pull, or the latest.
     pub fn commits(&self) -> Vec<&Commit> {
-        let Some(Row { status, .. }) = self.current() else {
-            return Vec::new();
-        };
-        // `recent` is empty unless both others are.
-        let lists = [&status.unpushed, &status.to_pull, &status.recent];
-        lists.into_iter().flatten().collect()
+        let row = self.current();
+        row.map_or_else(Vec::new, |row| listed(&row.status).collect())
+    }
+
+    /// Whether one commit in full is what the screen shows, or would without
+    /// help or a question. The output of a run covers it.
+    pub fn shows_commit(&self) -> bool {
+        self.screen == Screen::Commit && !self.output_open
+    }
+
+    /// The repo of the open commit. None if no commit is open.
+    pub fn open_repo(&self) -> Option<&RepoStatus> {
+        let (path, _) = self.open_commit.as_ref()?;
+        let mut statuses = self.rows.iter().map(|row| &row.status);
+        statuses.find(|status| status.repo.path == *path)
+    }
+
+    /// The open commit, if its repo still lists it.
+    fn open_listed(&self) -> Option<&Commit> {
+        let (_, id) = self.open_commit.as_ref()?;
+        listed(self.open_repo()?).find(|commit| commit.id == *id)
+    }
+
+    /// The lines of the open commit, or what to say in their place.
+    pub fn detail_lines(&self) -> &[TextLine] {
+        &self.detail_lines
     }
 
     /// The line above the key hints.
@@ -692,6 +753,9 @@ impl App {
         }
         if let Some(error) = &self.load_error {
             return error.to_string();
+        }
+        if self.shows_commit() && self.open_listed().is_none() {
+            return UNLISTED.to_owned();
         }
         if let Some(line) = &self.run_line {
             return self.with_age(line.clone());
@@ -899,10 +963,61 @@ impl App {
     fn close_vanished(&mut self, label: &Clean) {
         self.commit_cursor = 0;
         self.commit_top = 0;
-        if self.screen == Screen::Commits {
-            self.screen = Screen::Repos;
+        if self.screen != Screen::Repos {
+            self.go_back_to(Screen::Repos);
             self.notice = Some(format!("{label} is no longer in the list."));
         }
+    }
+
+    /// Open the highlighted commit in full.
+    fn open_highlighted(&mut self) -> Option<Effect> {
+        let repo = self.current()?.status.repo.clone();
+        let id = self.commits().get(self.commit_cursor)?.id.clone();
+        self.screen = Screen::Commit;
+        self.open_commit = Some((repo.path.clone(), id.clone()));
+        self.wrap_detail();
+        Some(Effect::ReadCommit { repo, id })
+    }
+
+    /// Leave the open commit, if there is one, for the list or the table.
+    fn go_back_to(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.open_commit = None;
+        self.detail = None;
+        self.detail_error = None;
+        self.detail_lines.clear();
+        self.detail_scroll = 0;
+    }
+
+    /// Take in a commit, unless another one is open by now, or none.
+    fn detail_read(
+        &mut self,
+        repo: PathBuf,
+        id: CommitId,
+        detail: Result<CommitDetail, Vec<Clean>>,
+    ) {
+        // A commit that was opened twice is read twice. It cannot have changed,
+        // so what is there already stays, also if the second read failed.
+        if self.open_commit != Some((repo, id)) || self.detail.is_some() {
+            return;
+        }
+        match detail {
+            Ok(detail) => self.detail = Some(detail),
+            Err(output) => self.detail_error = Some(output),
+        }
+        self.wrap_detail();
+    }
+
+    /// Wrap the open commit, for a window of another width or once it is read.
+    fn wrap_detail(&mut self) {
+        // A smaller window shows none of it.
+        let columns = self.window.0.max(view::MIN.0).into();
+        self.detail_lines = match (&self.open_commit, &self.detail, &self.detail_error) {
+            (None, ..) => Vec::new(),
+            (_, Some(detail), _) => view::commit_lines(detail, columns),
+            (_, None, Some(output)) => view::unread_commit_lines(output, columns),
+            (_, None, None) => view::awaited_commit_lines(),
+        };
     }
 
     /// The repos that `p` and `P` are for: the selected ones, or else the
@@ -1289,6 +1404,13 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') if self.help => self.help = false,
             // Help covers what the other keys act on.
             _ if self.help => {}
+            KeyCode::Esc | KeyCode::Char('q') if self.shows_commit() => {
+                self.go_back_to(Screen::Commits);
+            }
+            // The commit is behind the output.
+            KeyCode::Esc | KeyCode::Char('q') if self.screen == Screen::Commit => {
+                self.close_output();
+            }
             KeyCode::Esc | KeyCode::Char('q') if self.screen == Screen::Commits => {
                 self.screen = Screen::Repos;
             }
@@ -1300,13 +1422,18 @@ impl App {
             KeyCode::Esc | KeyCode::Char(' ' | 'a' | 'p' | 'P' | 'r') if running => {}
             KeyCode::Esc => self.select_all(false),
             KeyCode::Char('q') => return Some(Effect::Quit),
-            KeyCode::Enter if !self.rows.is_empty() => self.screen = Screen::Commits,
-            KeyCode::Tab if self.two_panes && !self.rows.is_empty() => {
-                self.screen = match self.screen {
-                    Screen::Repos => Screen::Commits,
-                    Screen::Commits => Screen::Repos,
-                };
+            KeyCode::Enter if self.screen == Screen::Repos && !self.rows.is_empty() => {
+                self.screen = Screen::Commits;
             }
+            KeyCode::Enter if self.screen == Screen::Commits && !self.output_open => {
+                return self.open_highlighted();
+            }
+            // One commit takes the whole width, so there is no other pane.
+            KeyCode::Tab if self.shows_commit() => {}
+            KeyCode::Tab if self.two_panes && !self.rows.is_empty() => match self.screen {
+                Screen::Repos => self.screen = Screen::Commits,
+                Screen::Commits | Screen::Commit => self.go_back_to(Screen::Repos),
+            },
             KeyCode::Char(' ') => {
                 if let Some(row) = self.rows.get_mut(self.cursor) {
                     row.selected = !row.selected;
@@ -1352,9 +1479,13 @@ impl App {
                     self.commit_top = 0;
                 }
             }
-            Screen::Commits if self.output_open => {
+            Screen::Commits | Screen::Commit if self.output_open => {
                 let (lines, page) = self.output_size();
                 self.output_scroll = scrolled(code, self.output_scroll, lines, page);
+            }
+            Screen::Commit => {
+                let (lines, page) = self.detail_size();
+                self.detail_scroll = scrolled(code, self.detail_scroll, lines, page);
             }
             Screen::Commits => {
                 let count = self.commits().len();
@@ -1363,13 +1494,19 @@ impl App {
         }
     }
 
-    /// The page for the highlighted commit if GitHub has it, or for the repo.
+    /// The page for the open or highlighted commit if GitHub has it, or for the
+    /// repo.
     fn open(&mut self) -> Option<Effect> {
-        let status = &self.current()?.status;
+        let status = match self.screen {
+            Screen::Commit => self.open_repo()?,
+            Screen::Repos | Screen::Commits => &self.current()?.status,
+        };
         let commit = match self.screen {
             Screen::Repos => None,
-            // The highlighted commit is not in view.
-            Screen::Commits if self.output_open => None,
+            // The commit is not in view.
+            Screen::Commits | Screen::Commit if self.output_open => None,
+            // None if it left the list: nothing says where it is now.
+            Screen::Commit => self.open_listed(),
             Screen::Commits => self.commits().get(self.commit_cursor).copied(),
         };
         let only_here = commit.is_some_and(|commit| status.unpushed.contains(commit));
@@ -1391,10 +1528,17 @@ impl App {
         (self.output_lines().count(), page)
     }
 
+    /// How many lines the open commit has, and how many are shown at once.
+    fn detail_size(&self) -> (usize, usize) {
+        (self.detail_lines.len(), view::commit_page(self.window.1))
+    }
+
     /// Bring the highlight back into a list that got shorter, and move the first
-    /// commit shown no further than needed. Keep the pages of the output and of
-    /// the question full.
+    /// commit shown no further than needed. Keep the pages of the output, of one
+    /// commit and of the question full.
     fn keep_in_view(&mut self) {
+        let (lines, page) = self.detail_size();
+        self.detail_scroll = self.detail_scroll.min(lines.saturating_sub(page));
         let (lines, page) = self.output_size();
         self.output_scroll = self.output_scroll.min(lines.saturating_sub(page));
         if let Overlay::Confirm { plan, scroll, .. } = &mut self.overlay {
@@ -1408,6 +1552,13 @@ impl App {
         let highest = self.commit_cursor.min(count.saturating_sub(page));
         self.commit_top = self.commit_top.clamp(lowest, highest);
     }
+}
+
+/// The commits of a repo in order: to push, to pull, or the latest.
+fn listed(status: &RepoStatus) -> impl Iterator<Item = &Commit> {
+    // `recent` is empty unless both others are.
+    let lists = [&status.unpushed, &status.to_pull, &status.recent];
+    lists.into_iter().flatten()
 }
 
 /// Where a key moves a highlight in a list of `count` lines.
@@ -3284,5 +3435,337 @@ pub(super) mod tests {
         assert!(a.take_changed() && a.needs_arming());
         press(&mut a, "Esc");
         assert!(a.take_changed() && !is_open(&a));
+    }
+    /// What git says about a commit, with this many files.
+    pub(in crate::tui) fn detail(id: &CommitId, files: usize) -> CommitDetail {
+        CommitDetail {
+            id: id.clone(),
+            author: Clean::new("Example"),
+            date: Clean::new("2026-12-28 10:00:00 +0100"),
+            message: ["subject", "", "body"].map(Clean::new).to_vec(),
+            files: (0..files)
+                .map(|n| ('M', Clean::new(&format!("src/{n}.rs"))))
+                .collect(),
+        }
+    }
+
+    /// The answer to the one `ReadCommit` in these effects.
+    pub(in crate::tui) fn answer(app: &mut App, effects: &[Effect], files: usize) {
+        let [Effect::ReadCommit { repo, id }] = effects else {
+            panic!("{effects:?}")
+        };
+        tell(app, repo, id, Ok(detail(id, files)));
+    }
+
+    fn tell(app: &mut App, repo: &Repo, id: &CommitId, detail: Result<CommitDetail, Vec<Clean>>) {
+        let (repo, id) = (repo.path.clone(), id.clone());
+        assert_eq!(app.update(Msg::Detail { repo, id, detail }), []);
+    }
+
+    /// `watching`, with the first commit of the first repo open and read.
+    fn reading(statuses: &[RepoStatus]) -> App {
+        let mut app = watching(statuses);
+        let effects = press(&mut app, "Enter Enter");
+        answer(&mut app, &effects, 40);
+        assert_eq!(app.screen, Screen::Commit);
+        app
+    }
+
+    /// A repo with one commit to push that no other sample lists.
+    fn lone(label: &str) -> RepoStatus {
+        let mut status = sample(label, 1, 1);
+        status.unpushed[0].id = CommitId::parse(&"f".repeat(40)).unwrap();
+        status
+    }
+
+    fn detail_text(app: &App) -> Vec<&str> {
+        app.detail_lines().iter().map(TextLine::as_str).collect()
+    }
+
+    #[test]
+    fn enter_opens_the_highlighted_commit_and_esc_and_q_go_back() {
+        // Also one that is only pulled, and one that only the upstream has.
+        let local = sample_blocked("b", 2, Block::PullOnly);
+        for (status, keys, at) in [
+            (sample("a", 2, 1), "Enter Down Enter", 1),
+            (sample("a", 2, 1), "Enter G Enter", 2),
+            (local, "Enter Enter", 0),
+            (sample("a", 0, 0), "Enter Enter", 0),
+        ] {
+            for back in ["Esc", "q"] {
+                let mut a = app(std::slice::from_ref(&status));
+                let id = a.commits()[at].id.clone();
+                let repo = status.repo.clone();
+                let opened = Some((repo.path.clone(), id.clone()));
+                assert_eq!(press(&mut a, keys), [Effect::ReadCommit { repo, id }]);
+                assert_eq!((a.screen, &a.open_commit), (Screen::Commit, &opened));
+                assert_eq!(press(&mut a, "Enter"), []);
+                assert_eq!(press(&mut a, back), []);
+                assert_eq!((a.screen, &a.open_commit), (Screen::Commits, &None));
+                assert_eq!(a.commit_cursor, at);
+                assert_eq!(press(&mut a, back), []);
+                assert_eq!(a.screen, Screen::Repos);
+            }
+        }
+        // Nothing to open.
+        let mut a = app(&[sample_blocked("a", 0, Block::NoCommits)]);
+        a.rows[0].status.recent.clear();
+        assert_eq!(press(&mut a, "Enter Enter"), []);
+        assert_eq!(a.screen, Screen::Commits);
+        // From the table, Enter opens only the list, also with two panes.
+        assert_eq!(press(&mut app(&[sample("a", 1, 0)]), "Enter"), []);
+        assert_eq!(
+            press(&mut reading(&[sample("a", 1, 0)]), "^C"),
+            [Effect::Interrupt]
+        );
+    }
+
+    #[test]
+    fn only_the_answer_for_the_open_commit_counts() {
+        let both = [sample("a", 2, 0), sample("b", 1, 0)];
+        let mut a = app(&both);
+        let first = press(&mut a, "Enter Enter");
+        assert_eq!(detail_text(&a), ["Reading this commit."]);
+        let second = press(&mut a, "Esc Down Enter");
+        answer(&mut a, &first, 1); // of the commit that was open before
+        assert_eq!(
+            (&a.detail, detail_text(&a)),
+            (&None, vec!["Reading this commit."])
+        );
+        // The same id in another repo.
+        let id = &both[0].unpushed[1].id;
+        tell(&mut a, &both[1].repo, id, Ok(detail(id, 1)));
+        assert_eq!(a.detail, None);
+        answer(&mut a, &second, 1);
+        assert_eq!(a.detail.as_ref().map(|detail| &detail.id), Some(id));
+        // After the view was closed.
+        press(&mut a, "Esc");
+        answer(&mut a, &second, 1);
+        assert_eq!((a.screen, &a.detail), (Screen::Commits, &None));
+        assert!(a.detail_lines().is_empty());
+    }
+
+    #[test]
+    fn a_commit_opened_twice_takes_the_first_good_answer() {
+        let status = sample("a", 1, 0);
+        let (repo, id) = (&status.repo, &status.unpushed[0].id);
+        let failed = || Err(vec![Clean::new("fatal: slow")]);
+        let mut a = app(std::slice::from_ref(&status));
+        let effects = press(&mut a, "Enter Enter Esc Enter");
+        assert_eq!(effects.len(), 2);
+        tell(&mut a, repo, id, failed());
+        assert_eq!(
+            detail_text(&a),
+            ["Could not read this commit.", "fatal: slow"]
+        );
+        tell(&mut a, repo, id, Ok(detail(id, 40)));
+        assert!(detail_text(&a).contains(&"M src/39.rs"));
+        press(&mut a, "G");
+        let scroll = a.detail_scroll;
+        assert!(scroll > 0);
+        // Neither a failure nor the same again changes what is being read.
+        tell(&mut a, repo, id, failed());
+        tell(&mut a, repo, id, Ok(detail(id, 40)));
+        assert_eq!((a.detail.is_some(), a.detail_scroll), (true, scroll));
+        assert!(detail_text(&a).contains(&"M src/39.rs"));
+        // Another commit starts at the top, with nothing of this one.
+        press(&mut a, "Esc Enter");
+        assert_eq!((a.detail_scroll, &a.detail), (0, &None));
+    }
+
+    #[test]
+    fn a_commit_scrolls_to_its_end_and_no_further() {
+        let mut a = reading(&[sample("a", 1, 0)]);
+        let last = |a: &App| a.detail_lines().len() - view::commit_page(a.window.1);
+        press(&mut a, "k");
+        assert_eq!(a.detail_scroll, 0);
+        press(&mut a, "j j PgDn");
+        assert_eq!(a.detail_scroll, 2 + view::commit_page(24));
+        press(&mut a, "k PgUp g G j PgDn");
+        assert_eq!(a.detail_scroll, last(&a));
+        // Another size keeps the page full, and a very high window shows it all.
+        a.set_window(120, 40);
+        assert_eq!(a.detail_scroll, last(&a));
+        a.set_window(120, 200);
+        assert_eq!(a.detail_scroll, 0);
+        a.set_window(80, 24);
+        press(&mut a, "G");
+        assert_eq!(a.detail_scroll, last(&a));
+        assert_eq!(a.commit_cursor, 0);
+    }
+
+    #[test]
+    fn a_commit_that_leaves_the_list_stays_open() {
+        let mut a = reading(&[sample("a", 2, 0), sample("b", 1, 0)]);
+        press(&mut a, "j j");
+        let before = (a.detail.clone(), a.detail_scroll);
+        // One more commit moves it, and changes nothing here.
+        let mut more = sample("a", 3, 0);
+        more.unpushed.rotate_left(2);
+        pass(&mut a, 20, &[more, sample("b", 1, 0)]);
+        assert_eq!(a.status_line(), "");
+        assert_eq!(opened(press(&mut a, "o")), "https://github.com/example/a");
+        assert_eq!(a.status_line(), "Not on GitHub yet, opened the repo page.");
+        // Pushed outside the tool, or amended.
+        let mut other = sample("a", 2, 0);
+        other.unpushed.remove(0);
+        a.take_changed();
+        pass(&mut a, 40, &[other, sample("b", 1, 0)]);
+        assert!(a.take_changed());
+        assert_eq!((a.detail.clone(), a.detail_scroll), before);
+        press(&mut a, "k j");
+        assert_eq!(
+            (a.screen, a.status_line().as_str()),
+            (Screen::Commit, UNLISTED)
+        );
+        // The highlight is on another commit by now, whose page this is not.
+        assert_eq!(opened(press(&mut a, "o")), "https://github.com/example/a");
+        assert_eq!(a.status_line(), UNLISTED);
+        press(&mut a, "Esc");
+        assert_eq!((a.screen, a.status_line().as_str()), (Screen::Commits, ""));
+    }
+
+    #[test]
+    fn a_refresh_or_a_push_can_drop_the_open_commit_too() {
+        let left = [sample("a", 0, 0), sample("b", 1, 0)];
+        let mut a = reading(&[lone("a"), sample("b", 1, 0)]);
+        press(&mut a, "r");
+        load(&mut a, &left);
+        assert_eq!(
+            (a.screen, a.status_line().as_str()),
+            (Screen::Commit, UNLISTED)
+        );
+
+        let mut a = reading(&[lone("a")]);
+        let effects = press(&mut a, "P");
+        planned(&mut a, &effects, &[lone("a")]);
+        a.arm();
+        assert_eq!(names(&press(&mut a, "y")), ["a"]);
+        finish(&mut a, "a", Outcome::Pushed(1), 0);
+        a.update(Msg::BatchDone);
+        // The output lies over the commit, with its own line and its own keys.
+        assert_eq!(a.status_line(), "1 pushed.");
+        assert!(a.output_open && !a.shows_commit());
+        press(&mut a, "Esc");
+        assert!(a.shows_commit() && a.detail.is_some());
+        assert_eq!(a.status_line(), UNLISTED);
+    }
+
+    #[test]
+    fn an_answer_after_the_commit_left_the_list_still_counts() {
+        let mut a = watching(&[lone("a")]);
+        let effects = press(&mut a, "Enter Enter");
+        pass(&mut a, 20, &[sample("a", 0, 0)]);
+        assert_eq!(a.status_line(), UNLISTED);
+        answer(&mut a, &effects, 1);
+        assert!(a.detail.is_some());
+        assert_eq!(a.status_line(), UNLISTED);
+    }
+
+    #[test]
+    fn the_open_commit_goes_with_its_repo() {
+        let both = [sample("a", 2, 0), sample("b", 1, 0)];
+        for refresh in [false, true] {
+            let mut a = reading(&both);
+            if refresh {
+                press(&mut a, "r");
+                a.update(Msg::Loaded(both[1..].to_vec(), Empty::default()));
+            } else {
+                pass(&mut a, 20, &both[1..]);
+            }
+            assert_eq!((a.screen, label(&a)), (Screen::Repos, "b"));
+            assert_eq!(a.status_line(), "a is no longer in the list.");
+            assert_eq!((&a.open_commit, &a.detail), (&None, &None));
+            assert!(a.detail_lines().is_empty() && a.detail_scroll == 0);
+        }
+        // Another repo that goes changes nothing.
+        let mut a = reading(&both);
+        pass(&mut a, 20, &both[..1]);
+        assert_eq!((a.screen, a.status_line().as_str()), (Screen::Commit, ""));
+    }
+
+    #[test]
+    fn the_page_of_the_open_commit() {
+        let mut a = watching(&[sample("a", 1, 1)]);
+        let effects = press(&mut a, "Enter G Enter");
+        let [Effect::ReadCommit { id, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        let page = format!("https://github.com/example/a/commit/{}", id.as_str());
+        assert_eq!(opened(press(&mut a, "o")), page); // before it is read, too
+        answer(&mut a, &effects, 1);
+        assert_eq!(opened(press(&mut a, "o")), page);
+        a.rows[0].status.address = None;
+        assert_eq!(press(&mut a, "o"), []);
+        assert_eq!(a.status_line(), "No GitHub page for this repo.");
+    }
+
+    #[test]
+    fn more_important_lines_come_before_an_unlisted_commit() {
+        let mut a = reading(&[lone("a")]);
+        pass(&mut a, 20, &[sample("a", 0, 1)]);
+        assert_eq!(a.status_line(), UNLISTED);
+        tick(&mut a, 40);
+        a.update(Msg::PassDone {
+            config_error: Some(Clean::new("bad config")),
+        });
+        assert_eq!(a.status_line(), "bad config");
+        assert_eq!(names(&press(&mut a, "p")), ["a"]);
+        press(&mut a, "Esc");
+        assert!(a.shows_commit());
+        assert_eq!(a.status_line(), "Pulling 1 repo.");
+    }
+
+    #[test]
+    fn a_commit_can_be_read_during_a_run() {
+        let mut a = confirming();
+        press(&mut a, "y Esc");
+        let effects = press(&mut a, "Enter Enter");
+        answer(&mut a, &effects, 40);
+        press(&mut a, "j");
+        assert_eq!(a.detail_scroll, 1);
+        assert_eq!(opened(press(&mut a, "o")), "https://github.com/example/a");
+        for dead in ["Space", "a", "p", "P", "r"] {
+            assert_eq!(press(&mut a, dead), [], "{dead}");
+        }
+        assert_eq!(selected(&a), ["a", "b"]);
+        assert_eq!(press(&mut a, "^C"), [Effect::StopRun]);
+        // The end of the run shows its output. The commit is still behind it.
+        finish(&mut a, "a", Outcome::Pushed(2), 0);
+        finish(&mut a, "b", Outcome::NotStarted, 1);
+        a.update(Msg::BatchDone);
+        assert!(!a.shows_commit() && !a.running());
+        press(&mut a, "j q");
+        assert!(a.shows_commit());
+        assert_eq!(a.detail_scroll, 1);
+        assert_eq!(press(&mut a, "q q"), []);
+        assert_eq!(a.screen, Screen::Repos);
+    }
+
+    #[test]
+    fn help_and_tab_over_a_commit() {
+        let mut a = reading(&[sample("a", 1, 0)]);
+        a.set_window(120, 30);
+        assert_eq!(press(&mut a, "? j G Enter o"), []);
+        assert_eq!(a.detail_scroll, 0);
+        press(&mut a, "q");
+        assert!(!a.help && a.shows_commit());
+        press(&mut a, "Tab"); // there is one pane
+        assert!(a.shows_commit());
+        // With the output over it there are two again.
+        press(&mut a, "p");
+        assert!(a.output_open);
+        press(&mut a, "Tab");
+        assert_eq!((a.screen, &a.open_commit), (Screen::Repos, &None));
+    }
+
+    #[test]
+    fn a_pass_that_changes_nothing_does_not_draw_an_open_commit_again() {
+        let mut a = reading(&[sample("a", 1, 0)]);
+        a.take_changed();
+        pass(&mut a, 20, &[sample("a", 1, 0)]);
+        assert!(!a.take_changed());
+        a.set_window(80, 24);
+        assert!(!a.take_changed());
     }
 }

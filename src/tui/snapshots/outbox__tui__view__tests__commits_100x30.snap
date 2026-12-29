@@ -31,4 +31,4 @@ expression: "text(&screen(&a, w, h))"
                                                     |
 
 4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
-space select | a all | p pull | P push | esc back | o GitHub | ? help
+space select | p pull | P push | enter open | esc back | o GitHub | ? help

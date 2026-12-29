@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: "text(&screen(&a, w, h))"
+---
+api  1e389fc000000000000000000000000000000000
+M src/11.rs
+M src/12.rs
+M src/13.rs
+M src/14.rs
+M src/15.rs
+M src/16.rs
+M src/17.rs
+M src/18.rs
+M src/19.rs
+M src/20.rs
+M src/21.rs
+M src/22.rs
+M src/23.rs
+M src/24.rs
+M src/25.rs
+M src/26.rs
+M src/27.rs
+M src/28.rs
+M src/29.rs
+                                                                     24-42 of 42
+
+4 selected: 71 commits to push, 1 repo blocked. 1 fetch failed.
+space select | a all | p pull | P push | esc back | o GitHub | ? help
