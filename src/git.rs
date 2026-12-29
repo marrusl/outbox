@@ -8,8 +8,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
@@ -23,8 +24,11 @@ pub const KILL_AFTER: Duration = Duration::from_secs(2);
 /// How long to wait for output that git's leftover children keep open.
 pub const PIPE_GRACE: Duration = Duration::from_millis(500);
 
-/// How often a running command is looked at.
+/// The longest wait between two looks at a running command.
 const POLL: Duration = Duration::from_millis(10);
+/// The first such wait. Short, because one row of the table takes about ten
+/// gits, one after another, and every wait past the end of one adds up.
+const FIRST_POLL: Duration = Duration::from_millis(1);
 /// The exit code reported for a command that a signal ended.
 const ENDED_BY_SIGNAL: i32 = -1;
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -299,6 +303,7 @@ impl Git {
         started: Instant,
         limit: Option<Duration>,
     ) -> Result<MutexGuard<'static, ()>, End> {
+        let mut pause = Pause::default();
         loop {
             let turn = match STARTING.try_lock() {
                 Ok(guard) => Some(guard),
@@ -312,7 +317,7 @@ impl Git {
             if let Some(guard) = turn {
                 return Ok(guard);
             }
-            thread::sleep(POLL);
+            pause.sleep();
         }
     }
 
@@ -369,6 +374,7 @@ impl Git {
         started: Instant,
         limit: Option<Duration>,
     ) -> std::io::Result<End> {
+        let mut pause = Pause::default();
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(exited(status));
@@ -381,8 +387,25 @@ impl Git {
                     end
                 });
             }
-            thread::sleep(POLL);
+            pause.sleep();
         }
+    }
+}
+
+/// The waits between looks at something: `FIRST_POLL`, then twice as long each
+/// time, up to `POLL`.
+struct Pause(Duration);
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self(FIRST_POLL)
+    }
+}
+
+impl Pause {
+    fn sleep(&mut self) {
+        thread::sleep(self.0);
+        self.0 = (self.0 * 2).min(POLL);
     }
 }
 
@@ -440,24 +463,34 @@ fn stop_group(child: &mut Child) -> std::io::Result<ExitStatus> {
 struct Reader {
     /// `None` once the caller has taken the output. Later bytes are dropped.
     buffer: Arc<Mutex<Option<Vec<u8>>>>,
-    thread: Option<JoinHandle<()>>,
+    /// Never gets a message. The thread closes it when it ends. `None` if there
+    /// was no pipe to read.
+    ended: Option<Receiver<()>>,
 }
 
 impl Reader {
     fn start(pipe: Option<impl Read + Send + 'static>) -> std::io::Result<Self> {
         let buffer = Arc::new(Mutex::new(Some(Vec::new())));
         let shared = Arc::clone(&buffer);
-        let read = |pipe| thread::Builder::new().spawn(move || read_into(pipe, &shared));
-        let thread = pipe.map(read).transpose()?;
-        Ok(Self { buffer, thread })
+        let read = |pipe| {
+            let (sender, ended) = mpsc::channel();
+            thread::Builder::new().spawn(move || {
+                read_into(pipe, &shared);
+                drop(sender);
+            })?;
+            Ok::<_, Error>(ended)
+        };
+        let ended = pipe.map(read).transpose()?;
+        Ok(Self { buffer, ended })
     }
 
     /// What arrived by the end of the pipe or by the deadline. After the
     /// deadline the thread stays behind, still emptying the pipe, so whoever
     /// holds the other end is not disturbed.
     fn finish(self, deadline: Instant) -> Vec<u8> {
-        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < deadline {
-            thread::sleep(POLL);
+        if let Some(ended) = &self.ended {
+            // Both outcomes lead on: the thread has ended, or time is up.
+            let _ = ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         lock(&self.buffer).take().unwrap_or_default()
     }
