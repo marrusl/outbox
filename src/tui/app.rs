@@ -304,8 +304,6 @@ pub struct App {
     next_pass: Duration,
     /// Whether a pass is wanted sooner than that.
     recheck_wanted: bool,
-    /// The age of the oldest pull count, once that is worth saying.
-    old: Option<String>,
     /// Whether the screen may differ from what was drawn last.
     changed: bool,
 }
@@ -347,7 +345,6 @@ impl App {
             pass: Pass::Idle,
             next_pass: Duration::ZERO,
             recheck_wanted: false,
-            old: None,
             changed: true,
         }
     }
@@ -496,10 +493,6 @@ impl App {
         // The clock never goes back. If it did, nothing may wait for hours.
         self.last_key = self.last_key.min(now);
         self.next_pass = self.next_pass.min(now.saturating_add(RECHECK));
-        let fetched = self.rows.iter().filter(|row| row.can_fetch());
-        let oldest = fetched.filter_map(|row| row.fetched_at).min();
-        let oldest = oldest.map(|at| now.saturating_sub(at));
-        self.old = oldest.filter(|&old| old >= OLD).map(age);
         if self.paused() {
             return None;
         }
@@ -683,7 +676,7 @@ impl App {
             return error.to_string();
         }
         if let Some(line) = &self.run_line {
-            return line.clone();
+            return self.with_age(line.clone());
         }
         if self.rows.iter().any(|row| row.selected) {
             return self.with_age(self.selection_line());
@@ -699,9 +692,17 @@ impl App {
         self.with_age(self.idle_line())
     }
 
+    /// How old the oldest pull count is, once that is worth saying.
+    fn old(&self) -> Option<String> {
+        let fetched = self.rows.iter().filter(|row| row.can_fetch());
+        let oldest = fetched.filter_map(|row| row.fetched_at).min();
+        let oldest = oldest.map(|at| self.now.saturating_sub(at));
+        oldest.filter(|&old| old >= OLD).map(age)
+    }
+
     /// Add how old the pull counts are, once that is worth saying.
     fn with_age(&self, line: String) -> String {
-        let Some(old) = &self.old else {
+        let Some(old) = self.old() else {
             return line;
         };
         let note = format!("Pull counts are up to {old} old, r updates them.");
@@ -796,7 +797,7 @@ impl App {
         let missing = self.rows.iter().filter(is_missing).count();
         let failed = self.failed_among(|row| !is_missing(&row));
         if missing == 0 && failed.is_none() && statuses().all(|s| s.to_pull.is_empty()) {
-            let all = match self.old {
+            let all = match self.old() {
                 None => "Everything is pushed and up to date.",
                 Some(_) => "Everything is pushed.",
             };
@@ -3162,6 +3163,36 @@ pub(super) mod tests {
         assert_eq!(a.rows[0].status, kept);
         a.update(Msg::BatchDone);
         assert!(matches!(tick(&mut a, 1)[..], [Effect::Recheck(_)]));
+    }
+
+    #[test]
+    fn the_line_of_a_finished_run_says_how_old_pull_counts_are() {
+        const DONE: &str = "1 pulled.";
+        let mut a = watching(&[sample("a", 0, 1), sample("b", 0, 0)]);
+        tick(&mut a, 599);
+        press(&mut a, "p");
+        tick(&mut a, 660);
+        assert_eq!(a.status_line(), "Pulling 1 repo."); // it has no room for more
+        finish(&mut a, "a", Outcome::Pulled(1), 0);
+        a.update(Msg::BatchDone);
+        let done = a.run_line.clone().unwrap();
+        assert!(a.output_open && done.starts_with(DONE), "{done}");
+        for (at, old) in [(660, "11 min"), (3 * 3600, "3 h")] {
+            tick(&mut a, at);
+            assert_eq!(
+                a.status_line(),
+                format!("{done} Pull counts are up to {old} old, r updates them.")
+            );
+        }
+
+        // Counts that the run itself updated are not called old, not even before
+        // the next tick.
+        let mut a = watching(&[sample("a", 0, 1)]);
+        tick(&mut a, 660);
+        press(&mut a, "p");
+        finish(&mut a, "a", Outcome::Pulled(1), 0);
+        a.update(Msg::BatchDone);
+        assert_eq!(a.status_line(), done);
     }
 
     #[test]
