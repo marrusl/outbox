@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Refuse Co-Authored-By trailers. Attribution is one line naming the tool and
+# the model: "Assisted-by: <tool> (<model>)".
+set -euo pipefail
+if grep -v '^#' "$1" | grep -qiE '^[[:space:]]*Co-Authored-By:'; then
+  echo 'commit-msg: refused. Use "Assisted-by: <tool> (<model>)", not Co-Authored-By.' >&2
+  exit 1
+fi

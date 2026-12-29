@@ -1,0 +1,35 @@
+name: CI
+on:
+  # Every push, branch or tag. release.yml also calls this, so a v* tag runs it twice.
+  push:
+  pull_request:
+  workflow_call:
+permissions: {}
+jobs:
+  macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: brew install fish
+      - run: rustup toolchain install stable --component rustfmt,clippy && rustup default stable
+      - run: scripts/check
+  fedora:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+      options: --init
+    permissions:
+      contents: read
+    steps:
+      # Before checkout: without git the action downloads a tarball instead.
+      - run: dnf install -y git fish gcc cargo rustfmt clippy
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The checkout belongs to another user than the container's.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: scripts/check
