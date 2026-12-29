@@ -84,20 +84,30 @@ pub fn fetch_all(git: &Git, repos: &[Repo], done: &(dyn Fn(RepoStatus) + Sync)) 
 }
 
 /// Call `work` once with each repo and its index, on at most `AT_ONCE` threads.
+///
+/// This thread is one of them, so the work gets done even if no other can start.
 fn for_each(repos: &[Repo], work: &(dyn Fn(usize, &Repo) + Sync)) {
     let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..repos.len().min(AT_ONCE) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(repo) = repos.get(index) else {
-                        return;
-                    };
-                    work(index, repo);
-                }
-            });
+    let take_turns = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(repo) = repos.get(index) else {
+                return;
+            };
+            work(index, repo);
         }
+    };
+    thread::scope(|scope| {
+        for _ in 1..repos.len().min(AT_ONCE) {
+            // Unlike `Scope::spawn`, this does not panic without room for a thread.
+            if thread::Builder::new()
+                .spawn_scoped(scope, take_turns)
+                .is_err()
+            {
+                break;
+            }
+        }
+        take_turns();
     });
 }
 
