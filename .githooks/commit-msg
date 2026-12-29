@@ -3,8 +3,9 @@
 # the model: "Assisted-by: <tool> (<model>)".
 set -euo pipefail
 # No -q: a grep that stops at the first match can kill the one feeding it with
-# SIGPIPE, which pipefail reads as no match. GNU grep also stops early when it
-# writes straight to /dev/null, so the output goes there through cat.
+# SIGPIPE, which pipefail reads as no match. Some greps also change how they
+# read when writing straight to /dev/null, so the output goes there through cat,
+# which is safe with any grep.
 if grep -v '^#' "$1" | grep -iE '^[[:space:]]*Co-Authored-By:' | cat >/dev/null; then
   echo 'commit-msg: refused. Use "Assisted-by: <tool> (<model>)", not Co-Authored-By.' >&2
   exit 1
