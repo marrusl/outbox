@@ -357,7 +357,7 @@ fn result(
     }
     if outcome == Outcome::PushFailed {
         if last_own.is_some_and(LineAbout::remote_moved_on) {
-            add("Press r to refresh and see what changed.");
+            add("The remote has commits that are not here. Refresh to see them.");
         }
         match out.end {
             End::Exited(0) => add("git did not say what became of this push."),
@@ -559,7 +559,7 @@ mod tests {
         let there_already = format!("=\t{id}:refs/heads/heads/main\t[up to date]\n");
         let named_tag = "By git's output, the commits went to refs/tags/x and not to main.";
         let named = "By git's output, the commits went to heads/main and not to main.";
-        let hint = "Press r to refresh and see what changed.";
+        let hint = "The remote has commits that are not here. Refresh to see them.";
         let broken = "If the connection broke partway, the commits may have arrived. \
                       A refresh shows whether they did.";
         let unknown = "The push may have gone through. A refresh shows whether it did.";

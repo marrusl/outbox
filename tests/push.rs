@@ -256,7 +256,7 @@ fn git_refuses_what_it_should() {
     );
     assert_eq!(w.remote_tip("gone", "main"), "");
     assert_eq!(w.remote_tip("ahead", "main"), theirs.as_str());
-    let hint = "Press r to refresh and see what changed.";
+    let hint = "The remote has commits that are not here. Refresh to see them.";
     assert_eq!(text(&reports[1]).last(), Some(&hint));
 }
 

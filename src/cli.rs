@@ -320,7 +320,7 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
     let code = if plan.has_skipped() { INCOMPLETE } else { DONE };
     // Not on stderr, which may lead elsewhere: the person has to know that the
     // list may be out of date.
-    let remarks = reasons(&statuses).into_iter().chain(plan.notes());
+    let remarks = statuses.iter().filter_map(problem).chain(plan.notes());
     if plan.is_empty() {
         stop.exit_on_signal(INTERRUPTED);
         if git.stopped() {
@@ -354,6 +354,17 @@ fn push(source: &Source, names: &[String], out: &mut dyn Write) -> u8 {
         complain(&format!("outbox: cannot ask: {error}"));
     }
     code
+}
+
+/// What `push` says about a repo that could not be fetched or read. Each is
+/// named, because there is no table to show which ones it holds for.
+fn problem(status: &RepoStatus) -> Option<String> {
+    let (label, reason) = (&status.repo.label, reason(status)?);
+    Some(if unreadable(status) {
+        format!("Could not read {label}: {reason}")
+    } else {
+        format!("Could not fetch {label}, so this list may be out of date: {reason}")
+    })
 }
 
 /// The repos with these names, or all of them. Or the exit code, once the
@@ -497,17 +508,22 @@ fn fetch_each(git: &Git, repos: &[Repo]) -> Vec<RepoStatus> {
     receiver.into_iter().collect()
 }
 
+/// The first line about a failed read or fetch: the one that the State column
+/// shows.
+fn reason(status: &RepoStatus) -> Option<&Clean> {
+    let lines = match &status.push {
+        Err(Block::ReadFailed(lines)) => lines,
+        _ => status.fetch_failed.as_deref().unwrap_or_default(),
+    };
+    // Git can begin with an empty line.
+    lines.iter().find(|line| !line.as_str().trim().is_empty())
+}
+
 /// Each reason for a failed read or fetch once, with the first repo it holds for.
 fn reasons(statuses: &[RepoStatus]) -> Vec<String> {
     let mut found: Vec<(&Clean, &Clean, usize)> = Vec::new();
     for status in statuses {
-        // One for each repo, the one that the State column shows.
-        let lines = match &status.push {
-            Err(Block::ReadFailed(lines)) => lines,
-            _ => status.fetch_failed.as_deref().unwrap_or_default(),
-        };
-        // Git can begin with an empty line.
-        let Some(reason) = lines.iter().find(|line| !line.as_str().trim().is_empty()) else {
+        let Some(reason) = reason(status) else {
             continue;
         };
         match found.iter_mut().find(|(_, seen, _)| *seen == reason) {

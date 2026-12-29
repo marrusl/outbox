@@ -274,7 +274,6 @@ fn each_push_is_reported_and_then_the_total() {
     let plan = t.raw();
     // More lines than the screen has, so only its end is sure to be seen.
     assert!(plan.lines().count() > ROWS.into() && plan.ends_with(question));
-    assert!(plan.contains("\noutbox: website: fatal: "), "{plan}");
     let at = |text: &str| plan.find(text).unwrap();
     assert!(at("website 1") < at("api 1") && at("api 1") < at("notes 1"));
     thread::sleep(SETTLE);
@@ -289,6 +288,43 @@ fn each_push_is_reported_and_then_the_total() {
     let want = ["website: pushed 40", "api: pushed 1", "notes: push failed"];
     assert_eq!(heads, want, "{reports}");
     assert!(reports.contains("\n  tests failed\n"), "{reports}");
+}
+
+#[test]
+fn every_repo_that_could_not_be_fetched_is_named() {
+    let w = World::new();
+    for name in ["api", "broken", "notes", "website"] {
+        let r = w.repo(name);
+        w.commit(&r, "two");
+        w.sh(&r, &["remote", "set-url", "origin", "/gone"]);
+        match name {
+            "broken" => std::fs::write(r.join(".git/HEAD"), "nonsense").unwrap(),
+            "notes" => {
+                w.sh(&r, &["checkout", "-q", "--detach"]);
+            }
+            _ => {}
+        }
+    }
+    let mut t = start(&w, &["push"]);
+    t.wait_for("[y/N] ");
+    let plan = t.raw().replace('\r', "");
+    let unfetched = |name| {
+        format!(
+            "Could not fetch {name}, so this list may be out of date: \
+             fatal: '/gone' does not appear to be a git repository"
+        )
+    };
+    let remarks: Vec<_> = plan.lines().skip(4).collect();
+    assert_eq!(remarks.len(), 7, "{plan}");
+    assert_eq!(remarks[0], unfetched("api"));
+    assert!(remarks[1].starts_with("Could not read broken: fatal: "));
+    assert_eq!(remarks[2], unfetched("notes"));
+    assert_eq!(remarks[3], unfetched("website"));
+    assert_eq!(remarks[4], "Skipping broken: read failed");
+    assert_eq!(remarks[5], "Skipping notes: detached");
+    thread::sleep(SETTLE);
+    t.send("n\n");
+    assert_eq!(t.exit_code(), 1);
 }
 
 #[test]
