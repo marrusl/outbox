@@ -77,7 +77,7 @@ fn for_each(repos: &[Repo], work: &(dyn Fn(usize, &Repo) + Sync)) {
 ///
 /// `remote` cannot be taken for an option: `git remote get-url` refuses a name
 /// that begins with `-`, so `read` never gives one.
-fn fetch_args(remote: &str) -> [&str; 9] {
+fn fetch_args(remote: &str) -> [&str; 10] {
     [
         // Ends a fetch with almost no data for 20 seconds. The limit is this low
         // because a server preparing a large answer sends only a few bytes every
@@ -92,6 +92,10 @@ fn fetch_args(remote: &str) -> [&str; 9] {
         "--no-write-fetch-head",
         // Keeps git's cleanup from starting.
         "--no-auto-maintenance",
+        // Wins over the person's own config, where pruning can delete a tag that
+        // was never pushed. Tags are only pruned along with the rest, so this
+        // covers `pruneTags` too.
+        "--no-prune",
         remote,
     ]
 }
@@ -137,6 +141,7 @@ mod tests {
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
                 "--no-auto-maintenance",
+                "--no-prune",
                 "origin"
             ]
         );

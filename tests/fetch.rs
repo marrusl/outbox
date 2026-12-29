@@ -3,6 +3,7 @@
 mod support;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::slice::from_ref;
 use std::sync::Mutex;
 
@@ -63,6 +64,36 @@ fn a_fetch_with_news_writes_no_fetch_head() {
     let s = fetch_and_read(&w.git(), &repo_at(&r));
     assert_eq!((s.to_pull.len(), s.fetch_failed), (1, None));
     assert!(!r.join(".git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn a_fetch_deletes_no_refs_even_if_the_config_asks_for_it() {
+    let w = World::new();
+    let r = w.repo("api");
+    w.sh(&r, &["push", "-q", "origin", "main:topic"]);
+    // From the remote's side, so that the local repo still has its ref.
+    let remote = w.sh(&r, &["remote", "get-url", "origin"]);
+    w.sh(Path::new(&remote), &["branch", "-q", "-D", "topic"]);
+    w.sh(&r, &["tag", "never-pushed"]);
+    for key in [
+        "fetch.prune",
+        "fetch.pruneTags",
+        "remote.origin.prune",
+        "remote.origin.pruneTags",
+    ] {
+        w.sh(&r, &["config", key, "true"]);
+    }
+    let refs = ["refs/tags/never-pushed", "refs/remotes/origin/topic"];
+    let kept = || {
+        w.sh(
+            &r,
+            &[&["for-each-ref", "--format=%(refname)"], &refs[..]].concat(),
+        )
+    };
+    let before = kept();
+    assert_eq!(before.lines().count(), refs.len());
+    let s = fetch_and_read(&w.git(), &repo_at(&r));
+    assert_eq!((kept(), s.fetch_failed), (before, None));
 }
 
 #[test]
