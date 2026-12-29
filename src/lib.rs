@@ -1,6 +1,7 @@
 //! Unpushed work across many git repos: read it, then push or pull what was picked.
 
 pub mod config;
+pub mod discover;
 pub mod git;
 pub mod platform;
 pub mod remote;

@@ -1,0 +1,661 @@
+//! Find the repos the config names, label them, and look names up.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::text::Clean;
+
+/// What makes a folder a repo, when it is a folder itself.
+const GIT_FOLDER: &str = ".git";
+/// How alike two words must be for one to be suggested for the other, from 0 to 1.
+const CLOSE_ENOUGH: f64 = 0.8;
+
+/// A repo the config finds, or an entry of the config that finds nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo {
+    /// Full path with symlinks resolved. This is the repo's identity.
+    pub path: PathBuf,
+    /// The name in the table: the folder name, or more of the path if that is shared.
+    pub label: Clean,
+    /// Whether the rules let it be pushed. Never true for a missing entry.
+    pub may_push: bool,
+    /// Listed in the config but not there, or not a repo.
+    pub missing: bool,
+}
+
+/// Every repo the config finds, by label ignoring case, with missing entries included. Runs no git.
+pub fn discover(config: &Config) -> Vec<Repo> {
+    // Each path once, with whether it is missing.
+    let mut found = BTreeMap::new();
+    // An excluded path that is not there has nothing to hide.
+    let exclude: Vec<_> = config
+        .exclude
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    for root in &config.roots {
+        match listable(&root.path) {
+            Ok(path) => {
+                for repo in walk(path, root.depth, &exclude) {
+                    found.insert(repo, false);
+                }
+            }
+            Err(path) => {
+                found.insert(path, true);
+            }
+        }
+    }
+    for listed in &config.repos {
+        let (path, missing) = match listed.canonicalize() {
+            Ok(path) => {
+                let missing = !is_repo(&path);
+                (path, missing)
+            }
+            Err(_) => (listed.clone(), true),
+        };
+        found.insert(path, missing);
+    }
+    let mut protected = Vec::new();
+    for rule in &config.rules {
+        match Folder::new(&rule.path) {
+            Ok(folder) if !rule.push => protected.push(folder),
+            Ok(_) => {}
+            Err(_) => {
+                found.insert(rule.path.clone(), true);
+            }
+        }
+    }
+
+    let (paths, missing): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    let labels = label_all(&paths);
+    let mut repos: Vec<_> = paths
+        .into_iter()
+        .zip(missing)
+        .zip(labels)
+        .map(|((path, missing), label)| Repo {
+            may_push: !missing && !protected.iter().any(|folder| folder.covers(&path)),
+            path,
+            label,
+            missing,
+        })
+        .collect();
+    repos.sort_by_cached_key(|repo| repo.label.as_str().to_lowercase());
+    repos
+}
+
+/// A root with symlinks resolved, or the path to show as missing. A root that
+/// is a repo is never listed, so it does not have to be readable.
+fn listable(root: &Path) -> Result<PathBuf, PathBuf> {
+    let path = root.canonicalize().map_err(|_| root.to_owned())?;
+    if is_repo(&path) || fs::read_dir(&path).is_ok() {
+        Ok(path)
+    } else {
+        Err(path)
+    }
+}
+
+/// The repos at or below `root`, at most `depth` folders down. Stops at each
+/// repo, and passes over hidden folders, symlinks and what cannot be listed.
+fn walk(root: PathBuf, depth: u8, exclude: &[PathBuf]) -> Vec<PathBuf> {
+    let mut repos = Vec::new();
+    let mut waiting = vec![(root, depth)];
+    while let Some((folder, depth)) = waiting.pop() {
+        if exclude.iter().any(|path| folder.starts_with(path)) {
+            continue;
+        }
+        if is_repo(&folder) {
+            repos.push(folder);
+            continue;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        waiting.extend(
+            entries
+                .flatten()
+                // The type of the entry itself, so a symlink is not a folder.
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+                .map(|entry| (entry.path(), depth)),
+        );
+    }
+    repos
+}
+
+/// Whether `.git` is itself a folder. In a linked worktree or a submodule it is
+/// a file. A symlink does not count either: it leads to another repo's commits,
+/// which a rule on that repo would not protect here.
+fn is_repo(folder: &Path) -> bool {
+    fs::symlink_metadata(folder.join(GIT_FOLDER)).is_ok_and(|git| git.is_dir())
+}
+
+/// A path that a rule names, known by more than how it is written.
+struct Folder {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl Folder {
+    fn new(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let id = disk_id(&path)?;
+        Ok(Self { path, id })
+    }
+
+    /// Whether `path` is this folder or below it. The ids matter because one
+    /// folder can have two resolved paths: macOS also shows its data disk at
+    /// `/System/Volumes/Data`, and Linux has bind mounts.
+    fn covers(&self, path: &Path) -> bool {
+        path.starts_with(&self.path)
+            || path
+                .ancestors()
+                .any(|folder| disk_id(folder).is_ok_and(|id| id == self.id))
+    }
+}
+
+/// The disk and the number on it that tell one file or folder from all others.
+fn disk_id(path: &Path) -> io::Result<(u64, u64)> {
+    let data = fs::metadata(path)?;
+    Ok((data.dev(), data.ino()))
+}
+
+/// A label for each path: the folder name, or as much more of the path as tells
+/// it from the others with that name.
+fn label_all(paths: &[PathBuf]) -> Vec<Clean> {
+    let names: Vec<_> = paths
+        .iter()
+        .map(|path| path_end(path, 1).as_str().to_lowercase())
+        .collect();
+    paths
+        .iter()
+        .enumerate()
+        .map(|(at, path)| {
+            let parts = (0..paths.len())
+                .filter(|&other| other != at && names[other] == names[at])
+                .map(|other| parts_needed(path, &paths[other]))
+                .max();
+            path_end(path, parts.unwrap_or(1))
+        })
+        .collect()
+}
+
+/// How many parts of two paths with the same folder name tell them apart,
+/// ignoring case if that is possible. All of them if nothing does.
+fn parts_needed(one: &Path, two: &Path) -> usize {
+    let all = one.components().count().max(two.components().count());
+    let ends = |parts| (path_end(one, parts), path_end(two, parts));
+    let differ_ignoring_case = |&parts: &usize| {
+        let (one, two) = ends(parts);
+        one.as_str().to_lowercase() != two.as_str().to_lowercase()
+    };
+    let differ = |&parts: &usize| {
+        let (one, two) = ends(parts);
+        one != two
+    };
+    (2..=all)
+        .find(differ_ignoring_case)
+        .or_else(|| (2..=all).find(differ))
+        .unwrap_or(all)
+}
+
+/// The last `parts` parts of a path, or all of it if it has fewer.
+fn path_end(path: &Path, parts: usize) -> Clean {
+    let all: Vec<_> = path.components().collect();
+    let end: PathBuf = all[all.len().saturating_sub(parts)..].iter().collect();
+    Clean::new(&end.to_string_lossy())
+}
+
+/// Why a name typed by a person does not pick one repo.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    /// No repo has this name.
+    #[error("no repo named \"{name}\".{}", closest.as_ref().map(|c| format!(" Did you mean {c}?")).unwrap_or_default())]
+    Unknown {
+        /// What was typed.
+        name: Clean,
+        /// The label most like it, if any is close.
+        closest: Option<Clean>,
+    },
+    /// More than one repo has this name.
+    #[error("\"{name}\" matches {}", matches.iter().map(Clean::as_str).collect::<Vec<_>>().join(", "))]
+    Ambiguous {
+        /// What was typed.
+        name: Clean,
+        /// The labels it fits.
+        matches: Vec<Clean>,
+    },
+}
+
+/// Look up names, each repo once, in the order given. No names means every repo.
+pub fn resolve(repos: &[Repo], names: &[String]) -> Result<Vec<Repo>, NameError> {
+    if names.is_empty() {
+        return Ok(repos.to_vec());
+    }
+    let mut picked: Vec<Repo> = Vec::new();
+    for name in names {
+        let repo = look_up(repos, name)?;
+        if !picked.iter().any(|seen| seen.path == repo.path) {
+            picked.push(repo.clone());
+        }
+    }
+    Ok(picked)
+}
+
+/// The one repo with this name: by its exact label, then ignoring case, then by
+/// the last part of its label.
+fn look_up<'a>(repos: &'a [Repo], name: &str) -> Result<&'a Repo, NameError> {
+    let lower = name.to_lowercase();
+    let last_part = |label: &str| label.rsplit('/').next().map(str::to_lowercase);
+    let levels: [&dyn Fn(&str) -> bool; 3] = [
+        &|label| label == name,
+        &|label| label.to_lowercase() == lower,
+        &|label| last_part(label).as_ref() == Some(&lower),
+    ];
+    for fits in levels {
+        let hits: Vec<_> = repos
+            .iter()
+            .filter(|repo| fits(repo.label.as_str()))
+            .collect();
+        match hits[..] {
+            [] => {}
+            [repo] => return Ok(repo),
+            _ => {
+                return Err(NameError::Ambiguous {
+                    name: Clean::new(name),
+                    matches: hits.iter().map(|repo| repo.label.clone()).collect(),
+                });
+            }
+        }
+    }
+    Err(NameError::Unknown {
+        name: Clean::new(name),
+        closest: closest(name, repos.iter().map(|repo| repo.label.as_str())).map(Clean::new),
+    })
+}
+
+/// The most similar candidate, ignoring case, if any is close.
+pub fn closest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let word = word.to_lowercase();
+    candidates
+        .map(|candidate| {
+            let likeness = strsim::jaro_winkler(&word, &candidate.to_lowercase());
+            (likeness, candidate)
+        })
+        .filter(|(likeness, _)| *likeness >= CLOSE_ENOUGH)
+        .max_by(|(one, _), (two, _)| one.total_cmp(two))
+        .map(|(_, candidate)| candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Deref;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::config::{Root, Rule};
+
+    /// Folders in a temporary place, removed when this is dropped.
+    struct Tree {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Deref for Tree {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    fn tree(folders: &[&str]) -> Tree {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        for folder in folders {
+            std::fs::create_dir_all(path.join(folder)).unwrap();
+        }
+        Tree { path, _dir: dir }
+    }
+
+    fn labels(repos: &[Repo]) -> Vec<String> {
+        repos.iter().map(|r| r.label.to_string()).collect()
+    }
+
+    /// Each repo as its label, whether it may be pushed and whether it is missing.
+    fn rows(config: &Config) -> Vec<(String, bool, bool)> {
+        discover(config)
+            .into_iter()
+            .map(|r| (r.label.to_string(), r.may_push, r.missing))
+            .collect()
+    }
+
+    fn root(path: PathBuf, depth: u8) -> Root {
+        Root { path, depth }
+    }
+
+    fn no_push(path: PathBuf) -> Rule {
+        Rule { path, push: false }
+    }
+
+    #[test]
+    fn walks_to_the_depth_and_no_further() {
+        let t = tree(&[
+            "w/a/.git",
+            "w/g/b/.git",
+            "w/g/h/c/.git",
+            "w/g/h/i/d/.git",
+            "w/.hid/e/.git",
+            "w/a/inner/.git",
+            "w/old/f/.git",
+        ]);
+        std::fs::create_dir_all(t.join("w/tree")).unwrap();
+        std::fs::write(t.join("w/tree/.git"), "gitdir: elsewhere").unwrap(); // a linked worktree
+        symlink(t.join("w/a"), t.join("w/link")).unwrap();
+        let mut c = Config {
+            roots: vec![root(t.join("w"), 3)],
+            exclude: vec![t.join("w/old")],
+            ..Config::default()
+        };
+        assert_eq!(labels(&discover(&c)), ["a", "b", "c"]);
+        c.roots[0].depth = 1;
+        assert_eq!(labels(&discover(&c)), ["a"]);
+        c.repos = vec![
+            t.join("w/a/inner"),
+            t.join("w/a"),
+            t.join("w/tree"),
+            t.join("gone"),
+        ];
+        let found = discover(&c);
+        assert_eq!(labels(&found), ["a", "gone", "inner", "tree"]);
+        assert_eq!(
+            found.iter().map(|r| r.missing).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_rule_covers_its_path_and_below_and_a_bad_path_shows() {
+        let t = tree(&["w/up/a/.git", "w/b/.git"]);
+        let c = Config {
+            roots: vec![root(t.join("w"), 3)],
+            rules: vec![no_push(t.join("w/up")), no_push(t.join("w/typo"))],
+            ..Config::default()
+        };
+        assert_eq!(
+            rows(&c),
+            [
+                ("a".into(), false, false),
+                ("b".into(), true, false),
+                ("typo".into(), false, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_holds_however_its_path_is_written() {
+        let t = tree(&["w/up/.git", "w/upper/.git", "w/other"]);
+        symlink(t.join("w"), t.join("link")).unwrap();
+        symlink(t.join("w/up"), t.join("direct")).unwrap();
+        for written in [
+            "w/up",
+            "w/up/",
+            "w//./up",
+            "w/other/../up",
+            "link/up",
+            "link/../w/up",
+            "direct",
+        ] {
+            // The repo is found through a plain root, through a symlink and by name.
+            for (roots, repos) in [
+                (vec![root(t.join("w"), 1)], vec![]),
+                (vec![root(t.join("link"), 1)], vec![]),
+                (vec![], vec![t.join("direct"), t.join("link/upper")]),
+            ] {
+                let c = Config {
+                    roots,
+                    repos,
+                    rules: vec![no_push(t.join(written))],
+                    ..Config::default()
+                };
+                assert_eq!(
+                    rows(&c),
+                    [("up".into(), false, false), ("upper".into(), true, false)],
+                    "{written}: {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_holds_in_another_letter_case() {
+        let t = tree(&["w/up/.git"]);
+        let c = Config {
+            roots: vec![root(t.join("w"), 1)],
+            rules: vec![no_push(t.join("W/Up"))],
+            ..Config::default()
+        };
+        if t.join("W/Up").exists() {
+            assert_eq!(rows(&c), [("up".into(), false, false)]);
+        } else {
+            // Letter case matters on this disk, so the rule names nothing and shows.
+            let mut got: Vec<_> = discover(&c)
+                .into_iter()
+                .map(|r| (r.path, r.may_push, r.missing))
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                [(t.join("W/Up"), false, true), (t.join("w/up"), true, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_holds_through_a_second_mount_of_the_disk() {
+        // macOS shows its data disk here as well as at `/`, and resolving a
+        // path does not turn one into the other. Other systems have no such path.
+        let t = tree(&["w/up/.git"]);
+        let second = PathBuf::from("/System/Volumes/Data").join(t.strip_prefix("/").unwrap());
+        if !second.exists() {
+            return;
+        }
+        for (searched, ruled) in [(&*t, &second), (&second, &*t)] {
+            for rule in ["w/up", "w"] {
+                let c = Config {
+                    roots: vec![root(searched.join("w"), 1)],
+                    rules: vec![no_push(ruled.join(rule))],
+                    ..Config::default()
+                };
+                assert_eq!(rows(&c), [("up".into(), false, false)], "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rules_that_disagree_block_the_push() {
+        let t = tree(&["w/up/.git"]);
+        for (one, two) in [("w/up", "w/up"), ("w", "w/up"), ("w/up", "w")] {
+            for push in [true, false] {
+                let c = Config {
+                    roots: vec![root(t.join("w"), 1)],
+                    rules: vec![
+                        Rule {
+                            path: t.join(one),
+                            push,
+                        },
+                        Rule {
+                            path: t.join(two),
+                            push: !push,
+                        },
+                    ],
+                    ..Config::default()
+                };
+                assert_eq!(rows(&c), [("up".into(), false, false)], "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_covers_a_listed_repo_that_the_search_leaves_out() {
+        let t = tree(&["w/old/.git", "w/g/deep/.git"]);
+        let c = Config {
+            roots: vec![root(t.join("w"), 1)],
+            repos: vec![t.join("w/old"), t.join("w/g/deep")],
+            exclude: vec![t.join("w/old")],
+            rules: vec![no_push(t.join("w/old")), no_push(t.join("w/g/deep"))],
+        };
+        assert_eq!(
+            rows(&c),
+            [("deep".into(), false, false), ("old".into(), false, false)]
+        );
+    }
+
+    #[test]
+    fn a_root_may_be_a_repo_or_be_missing() {
+        let t = tree(&["api/.git", "api/inner/.git", "empty"]);
+        std::fs::write(t.join("file"), "").unwrap();
+        symlink(t.join("loop"), t.join("loop")).unwrap();
+        for depth in [0, 3] {
+            let c = Config {
+                roots: ["api", "empty", "file", "gone", "loop"]
+                    .map(|name| root(t.join(name), depth))
+                    .into(),
+                ..Config::default()
+            };
+            assert_eq!(
+                rows(&c),
+                [
+                    ("api".into(), true, false),
+                    ("file".into(), false, true),
+                    ("gone".into(), false, true),
+                    ("loop".into(), false, true)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_inside_another_keeps_its_own_depth() {
+        let t = tree(&["w/a/.git", "w/g/b/.git", "w/g/h/c/.git"]);
+        let mut roots = vec![root(t.join("w"), 1), root(t.join("w/g"), 2)];
+        for _ in 0..2 {
+            let c = Config {
+                roots: roots.clone(),
+                ..Config::default()
+            };
+            assert_eq!(labels(&discover(&c)), ["a", "b", "c"]);
+            roots.reverse();
+        }
+    }
+
+    #[test]
+    fn a_git_folder_that_is_a_symlink_does_not_count() {
+        // It would push another repo's commits past the rule on that repo.
+        let t = tree(&["w/up/.git", "w/alias"]);
+        symlink(t.join("w/up/.git"), t.join("w/alias/.git")).unwrap();
+        let c = Config {
+            roots: vec![root(t.join("w"), 1)],
+            rules: vec![no_push(t.join("w/up"))],
+            ..Config::default()
+        };
+        assert_eq!(rows(&c), [("up".into(), false, false)]);
+    }
+
+    #[test]
+    fn shared_names_get_more_path() {
+        let t = tree(&["one/api/.git", "two/API/.git", "two/web/.git"]);
+        let c = Config {
+            roots: vec![root(t.clone(), 2)],
+            ..Config::default()
+        };
+        assert_eq!(labels(&discover(&c)), ["one/api", "two/API", "web"]);
+    }
+
+    #[test]
+    fn labels_take_only_the_path_they_need() {
+        for (paths, want) in [
+            (
+                &["/s/one/x/api", "/s/two/x/api", "/s/api"][..],
+                &["one/x/api", "two/x/api", "s/api"][..],
+            ),
+            (&["/api", "/s/api"], &["/api", "s/api"]),
+            // Only letter case differs, however much of the path is shown.
+            (&["/s/x/Web", "/s/x/web"], &["x/Web", "x/web"]),
+            (
+                &["/s/ONE/x/web", "/s/one/x/web"],
+                &["ONE/x/web", "one/x/web"],
+            ),
+            // The same once cleaned, so nothing can tell them apart.
+            (&["/s/api", "/s/a\u{200e}pi"], &["/s/api", "/s/api"]),
+            (&["/"], &["/"]),
+        ] {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let got: Vec<_> = label_all(&paths).iter().map(Clean::to_string).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn looks_names_up() {
+        let repo = |l: &str| Repo {
+            path: l.into(),
+            label: Clean::new(l),
+            may_push: true,
+            missing: false,
+        };
+        let all = [
+            repo("inventory"),
+            repo("one/api"),
+            repo("status"),
+            repo("two/api"),
+            repo("x/Web"),
+            repo("x/web"),
+        ];
+        let find = |names: &[&str]| {
+            resolve(
+                &all,
+                &names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .map(|r| labels(&r))
+        };
+        assert_eq!(find(&[]).unwrap().len(), 6);
+        assert_eq!(
+            find(&["INVENTORY", "inventory", "status"]).unwrap(),
+            ["inventory", "status"]
+        );
+        assert_eq!(find(&["x/web"]).unwrap(), ["x/web"]); // the exact spelling wins
+        assert_eq!(
+            find(&["inventroy"]).unwrap_err().to_string(),
+            "no repo named \"inventroy\". Did you mean inventory?"
+        );
+        assert_eq!(
+            find(&["zzzzz"]).unwrap_err().to_string(),
+            "no repo named \"zzzzz\"."
+        );
+        assert_eq!(
+            find(&["api"]).unwrap_err().to_string(),
+            "\"api\" matches one/api, two/api"
+        );
+    }
+
+    #[test]
+    fn repos_that_look_the_same_are_never_picked_by_name() {
+        let repo = |path: &str| Repo {
+            path: path.into(),
+            label: Clean::new("api"),
+            may_push: true,
+            missing: false,
+        };
+        assert!(matches!(
+            resolve(&[repo("/one"), repo("/two")], &["api".to_owned()]),
+            Err(NameError::Ambiguous { matches, .. }) if matches.len() == 2
+        ));
+    }
+}
