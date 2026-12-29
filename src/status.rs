@@ -149,8 +149,8 @@ impl Block {
                  Merge or rebase it yourself."
             }
             Self::PushElsewhere => {
-                "Git would push this branch to another branch or repo than its upstream. \
-                 It can be pulled here, but push it yourself."
+                "Git may push this branch to another branch or repo than its upstream, \
+                 so push it yourself. It can still be pulled here."
             }
             Self::PullOnly => "The config says push = false for this repo, so it is only pulled.",
         };
@@ -561,8 +561,8 @@ impl Reader<'_> {
         id.map(Some).ok_or_else(unexpected)
     }
 
-    /// The address a remote is fetched from, as git prints it. None if it has no address, which is an
-    /// error if the branch needs one.
+    /// The address a remote is fetched from, as git prints it. None if it has
+    /// no address, which is an error if the branch needs one.
     fn fetch_url(&self, remote: &str, needed: bool) -> Result<Option<String>, ReadError> {
         let out = self.run(&["remote", "get-url", remote])?;
         if !needed && out.end == End::Exited(NO_SUCH_REMOTE) {
