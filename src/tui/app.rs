@@ -444,7 +444,8 @@ impl App {
                 if let Some(at) = self.row_of(&status) {
                     let row = &mut self.rows[at];
                     row.fetching = false;
-                    if status.fetch_failed.is_none() {
+                    // Without a remote there was no fetch.
+                    if status.fetch_failed.is_none() && status.fetch_from.is_some() {
                         row.fetched_at = Some(self.now);
                     }
                     let status = self.under_current_rules(at, *status);
@@ -1069,11 +1070,16 @@ impl App {
             let row = &mut self.rows[at];
             row.activity = Some(Activity::Finished(report.outcome));
             row.selected = !report.outcome.is_done();
-            // The fetch of these worked, even if the merge was refused.
-            if matches!(
-                report.outcome,
-                Outcome::Pulled(_) | Outcome::UpToDate | Outcome::PullFailed
-            ) {
+            let fetched = match report.outcome {
+                Outcome::Pulled(_) | Outcome::UpToDate => true,
+                // Refused after the fetch, unless the remote is gone.
+                Outcome::PullFailed => {
+                    let after = report.after.as_ref();
+                    after.is_some_and(|after| after.fetch_from.is_some())
+                }
+                _ => false,
+            };
+            if fetched {
                 row.fetched_at = Some(self.now);
             }
             if let Some(mut after) = report.after.take() {
@@ -3193,6 +3199,33 @@ pub(super) mod tests {
         finish(&mut a, "a", Outcome::Pulled(1), 0);
         a.update(Msg::BatchDone);
         assert_eq!(a.status_line(), done);
+    }
+
+    #[test]
+    fn a_repo_that_gains_a_remote_misses_its_pull_count() {
+        const MISSING: &str = "Nothing to push. Pull counts are missing for 1 repo.";
+        let mut local = sample_blocked("a", 0, Block::NoRemote);
+        local.fetch_from = None;
+        let mut a = watching(std::slice::from_ref(&local)); // opened, with nothing to fetch
+        pass(&mut a, 20, &[sample("a", 0, 0)]);
+        assert_eq!(a.status_line(), MISSING);
+
+        // A pull does not fetch either if the remote is gone by then.
+        let mut a = App::new();
+        a.update(Msg::Loaded(vec![local.clone()], Empty::default()));
+        fetched(&mut a, local.clone());
+        pass(&mut a, 20, &[sample("a", 0, 0)]);
+        press(&mut a, "p");
+        a.update(Msg::Batch(BatchEvent::Finished(Report {
+            repo: local.repo.clone(),
+            outcome: Outcome::PullFailed,
+            output: vec![],
+            after: Some(local),
+        })));
+        a.update(Msg::BatchDone);
+        press(&mut a, "Esc Esc a a"); // away with the line of the run
+        pass(&mut a, 40, &[sample("a", 0, 0)]);
+        assert_eq!(a.rows[0].fetched_at, None);
     }
 
     #[test]
