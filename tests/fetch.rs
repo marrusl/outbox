@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use outbox::discover::Repo;
 use outbox::fetch::{fetch_all, fetch_and_read, read_all};
-use outbox::git::Stop;
+use outbox::git::{Git, Stop};
 use outbox::text::Clean;
 use support::{World, behind, repo_at, tripwire};
 
@@ -94,6 +94,28 @@ fn a_fetch_deletes_no_refs_even_if_the_config_asks_for_it() {
     assert_eq!(before.lines().count(), refs.len());
     let s = fetch_and_read(&w.git(), &repo_at(&r));
     assert_eq!((kept(), s.fetch_failed), (before, None));
+}
+
+#[test]
+fn a_fetch_sets_the_stall_limit_over_other_values() {
+    let w = World::new();
+    let r = w.repo("api");
+    let seen = w.path().join("seen");
+    // A local remote ignores the limit, but its program sees the variables.
+    let script = format!(
+        "echo $GIT_HTTP_LOW_SPEED_LIMIT $GIT_HTTP_LOW_SPEED_TIME >'{}'\nexec git upload-pack \"$@\"",
+        seen.display()
+    );
+    w.hook(&r, "record", &script);
+    let hook = r.join(".git/hooks/record");
+    let key = "remote.origin.uploadpack";
+    w.sh(&r, &["config", key, hook.to_str().unwrap()]);
+    let mut env = w.env();
+    env.push(("GIT_HTTP_LOW_SPEED_LIMIT".into(), "0".into()));
+    env.push(("GIT_HTTP_LOW_SPEED_TIME".into(), "1000".into()));
+    let s = fetch_and_read(&Git::with_env(env), &repo_at(&r));
+    assert_eq!(s.fetch_failed, None);
+    assert_eq!(std::fs::read_to_string(seen).unwrap(), "1 20\n");
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Fetch repos from their remotes, and read many of them at once.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use crate::discover::Repo;
 use crate::git::{End, FETCH_LIMIT, Git, GitOutput};
@@ -12,6 +14,11 @@ use crate::text::Clean;
 /// How many repos are fetched or read at the same time.
 pub const AT_ONCE: usize = 8;
 
+/// A fetch over HTTP ends once it gets fewer bytes a second than this for
+/// `STALL_SECONDS`. This low, because a server preparing a large answer sends
+/// only a few bytes every 5 seconds.
+const STALL_BYTES_PER_SECOND: &str = "1";
+const STALL_SECONDS: &str = "20";
 const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Fetch one repo if it has somewhere to fetch from, then read it.
@@ -23,9 +30,7 @@ pub fn fetch_and_read(git: &Git, repo: &Repo) -> RepoStatus {
     let Some(remote) = &before.fetch_from else {
         return before;
     };
-    // Not with the settings of a read, which would keep a partial clone from
-    // getting what it needs.
-    let result = git.run(&repo.path, &fetch_args(remote), Some(FETCH_LIMIT));
+    let result = fetch(git, &repo.path, remote);
     let stopped = matches!(&result, Ok(out) if out.end == End::Stopped);
     // After a stop no git starts, so another read would only lose the counts.
     let mut status = if stopped { before } else { read(git, repo) };
@@ -73,19 +78,35 @@ fn for_each(repos: &[Repo], work: &(dyn Fn(usize, &Repo) + Sync)) {
     });
 }
 
+/// Fetch from this remote, with the time limits every fetch has.
+///
+/// `git` must not have the settings of a read, which would keep a partial clone
+/// from getting what it needs.
+pub(crate) fn fetch(git: &Git, dir: &Path, remote: &str) -> std::io::Result<GitOutput> {
+    fetch_within(git, dir, remote, STALL_SECONDS, FETCH_LIMIT)
+}
+
+/// `fetch` with other limits, for tests.
+fn fetch_within(
+    git: &Git,
+    dir: &Path,
+    remote: &str,
+    stall_seconds: &str,
+    limit: Duration,
+) -> std::io::Result<GitOutput> {
+    // As variables, because these win over any config. In a config, a setting for
+    // one address wins over a general one, even one given with `-c`.
+    git.setting("GIT_HTTP_LOW_SPEED_LIMIT", STALL_BYTES_PER_SECOND)
+        .setting("GIT_HTTP_LOW_SPEED_TIME", stall_seconds)
+        .run(dir, &fetch_args(remote), Some(limit))
+}
+
 /// The arguments that fetch from this remote.
 ///
 /// `remote` cannot be taken for an option: `git remote get-url` refuses a name
 /// that begins with `-`, so `read` never gives one.
-fn fetch_args(remote: &str) -> [&str; 10] {
+fn fetch_args(remote: &str) -> [&str; 6] {
     [
-        // Ends a fetch with almost no data for 20 seconds. The limit is this low
-        // because a server preparing a large answer sends only a few bytes every
-        // 5 seconds.
-        "-c",
-        "http.lowSpeedLimit=1",
-        "-c",
-        "http.lowSpeedTime=20",
         "fetch",
         "--no-recurse-submodules",
         // A `git pull` running in the same repo reads that file.
@@ -125,18 +146,19 @@ fn problem(result: std::io::Result<GitOutput>) -> Option<Vec<Clean>> {
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind};
+    use std::net::TcpListener;
+    use std::process::Command;
 
     use super::*;
+
+    /// Tells `fetch_from_a_silent_server` which repo to fetch.
+    const HELPER_DIR: &str = "OUTBOX_TEST_DIR";
 
     #[test]
     fn the_fetch_command() {
         assert_eq!(
             fetch_args("origin"),
             [
-                "-c",
-                "http.lowSpeedLimit=1",
-                "-c",
-                "http.lowSpeedTime=20",
                 "fetch",
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
@@ -145,6 +167,53 @@ mod tests {
                 "origin"
             ]
         );
+    }
+
+    #[test]
+    fn no_other_setting_turns_the_stall_limit_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap(); // accepts, never answers
+        let host = format!("http://{}", server.local_addr().unwrap());
+        let config = dir.path().join("gitconfig");
+        // The settings for one address win over general ones, even over `-c`.
+        let text = format!(
+            "[remote \"origin\"]\n\turl = {host}/x.git\n\
+             [http]\n\tproxy =\n\
+             [http \"{host}\"]\n\tlowSpeedLimit = 0\n\tlowSpeedTime = 1000\n"
+        );
+        std::fs::write(&config, text).unwrap();
+        let env = [
+            ("HOME", dir.path().as_os_str()),
+            ("GIT_CONFIG_GLOBAL", config.as_os_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1".as_ref()),
+            ("GIT_ALLOW_PROTOCOL", "http".as_ref()),
+        ];
+        let own = env.map(|(name, value)| (name.into(), value.into()));
+        let made = Git::with_env(own.into()).run(dir.path(), &["init", "-q"], None);
+        assert!(made.unwrap().ok());
+        // Git has to inherit the last two, so a helper process gets them.
+        let helper = "fetch::tests::fetch_from_a_silent_server";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture", helper])
+            .envs(env)
+            .env(HELPER_DIR, dir.path())
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "0")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "1000")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{out:?}");
+    }
+
+    #[test]
+    #[ignore = "a helper process for no_other_setting_turns_the_stall_limit_off"]
+    fn fetch_from_a_silent_server() {
+        let dir = std::env::var_os(HELPER_DIR).expect("only another test runs this");
+        let limit = Duration::from_secs(10);
+        let out = fetch_within(&Git::default(), dir.as_ref(), "origin", "1", limit).unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.end, End::Exited(128), "{text}");
+        assert!(text.contains("too slow"), "{text}");
     }
 
     #[test]
