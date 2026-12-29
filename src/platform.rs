@@ -156,4 +156,20 @@ mod tests {
         assert!(has_desktop(&only("WAYLAND_DISPLAY")));
         assert!(has_desktop(&only("DISPLAY")));
     }
+
+    #[test]
+    fn an_empty_display_variable_is_no_display() {
+        let vars = |display: &'static str, wayland: &'static str| {
+            move |var: &str| match var {
+                "DISPLAY" => Some(OsString::from(display)),
+                "WAYLAND_DISPLAY" => Some(OsString::from(wayland)),
+                _ => None,
+            }
+        };
+        // macOS does not look at these, so there the answer is always yes.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(has_desktop(&vars("", "")), mac);
+        assert!(has_desktop(&vars("", "x")));
+        assert!(has_desktop(&vars("x", "")));
+    }
 }

@@ -88,6 +88,11 @@ fn hosted(address: &str) -> Option<RemoteAddr> {
             (authority, path.strip_prefix('/').unwrap_or(path))
         }
     };
+    // Git decodes a URL before it splits it, so an encoded `/` or `@` would have
+    // it connect to another host than the one read here.
+    if authority.contains('%') {
+        return None;
+    }
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_login, host)| host);
@@ -175,6 +180,23 @@ mod tests {
                 .as_str(),
             "https://h/a/b/c"
         );
+    }
+
+    #[test]
+    fn an_encoded_authority_is_not_read_as_a_host() {
+        // Git decodes the address before it splits it, so this one connects to
+        // example.com and not to github.com.
+        let wrong: Vec<_> = ["ssh", "git+ssh", "ssh+git", "https"]
+            .into_iter()
+            .map(|scheme| format!("{scheme}://example.com%2F@github.com/example/api"))
+            .map(|address| (RemoteAddr::parse(&address), address))
+            .filter(|(parsed, address)| {
+                *parsed != RemoteAddr::Other(address.clone())
+                    || parsed.page(None).is_some()
+                    || parsed.label().as_str().contains(['@', '%'])
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
