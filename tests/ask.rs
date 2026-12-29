@@ -154,6 +154,7 @@ fn the_question_shows_subjects_in_utf_8_whatever_git_is_set_to() {
     let mut t = start(&w, &["push"]);
     t.wait_for("[y/N]");
     assert!(t.raw().contains(" caf\u{e9}"), "{}", t.raw());
+    thread::sleep(SETTLE);
     t.send("n\n");
     assert_eq!(t.exit_code(), 1);
 }
