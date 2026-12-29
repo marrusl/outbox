@@ -317,6 +317,8 @@ fn result(
     let target = &confirmed.target;
     let own = own_line(&lines, target);
     let elsewhere = sent_elsewhere(&lines, target);
+    let tip = target.tip();
+    let mentioned = lines.iter().any(|line| line_about(line, tip).is_some());
     let (flag, summary) = own.map_or(("", ""), |(_, flag, summary)| (flag, summary));
     let outcome = match (out.end, flag) {
         // It may have reached the remote before it was ended.
@@ -360,6 +362,15 @@ fn result(
                 output.push(Clean::new(&format!("git failed with exit code {code}.")));
             }
             _ => {}
+        }
+        // Git exits with 1 when it was refused, by a hook or by the remote.
+        // With another code and no word on the commit, the remote may have
+        // taken it and then not been able to say so.
+        if !matches!(out.end, End::Exited(0 | 1)) && !mentioned {
+            output.push(Clean::new(
+                "If the connection broke partway, the commits may have arrived. \
+                 A refresh shows whether they did.",
+            ));
         }
     }
     (outcome, output)
@@ -539,6 +550,8 @@ mod tests {
         let not_here = format!("*\t{id}:refs/tags/\u{202e}x\t[new tag]\n");
         let named = "By git's output, the commits went to heads/main and not to main.";
         let hint = "Press r to refresh and see what changed.";
+        let broken = "If the connection broke partway, the commits may have arrived. \
+                      A refresh shows whether they did.";
         let unknown = "The push may have gone through. A refresh shows whether it did.";
         let exit = End::Exited;
         let cases = [
@@ -565,8 +578,23 @@ mod tests {
                 exit(128),
                 String::new(),
                 Outcome::PushFailed,
-                vec!["git failed with exit code 128."],
+                vec!["git failed with exit code 128.", broken],
             ),
+            (
+                exit(-1),
+                "from a hook\n".to_owned(),
+                Outcome::PushFailed,
+                vec![broken],
+            ),
+            // What git exits with when a hook refuses the push.
+            (
+                exit(1),
+                String::new(),
+                Outcome::PushFailed,
+                vec!["git failed with exit code 1."],
+            ),
+            // The remote did answer.
+            (exit(128), had.clone(), Outcome::PushFailed, vec![]),
             // The commit went to a branch that was not confirmed.
             (
                 exit(0),

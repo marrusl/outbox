@@ -12,13 +12,17 @@ use outbox::git::{CommitId, Stop};
 use outbox::push::{ConfirmedPush, PushPlan, push};
 use outbox::status::read;
 use outbox::text::Clean;
-use support::{World, repo_at};
+use support::{World, executable, repo_at};
 
 /// The first git that runs hooks named in a config.
 const HOOKS_IN_CONFIG_SINCE: (u32, u32) = (2, 54);
 
 /// The last line for a push whose end is not known.
 const MAY_HAVE_GONE: &str = "The push may have gone through. A refresh shows whether it did.";
+
+/// The last line for a push that failed in a way that a broken connection does.
+const MAY_HAVE_ARRIVED: &str = "If the connection broke partway, the commits may have arrived. \
+                                A refresh shows whether they did.";
 
 /// A plan for these repos, from what they hold now.
 fn plan_for(w: &World, repos: &[&PathBuf]) -> PushPlan {
@@ -186,14 +190,15 @@ fn a_mixed_batch_carries_on_and_can_be_retried() {
         w.commit(r, "two");
     }
     w.hook(&b, "pre-push", "echo no >&2; exit 1");
-    let outcomes: Vec<_> = go(&w, plan_for(&w, &[&a, &b, &c]).confirm())
-        .iter()
-        .map(|r| r.outcome)
-        .collect();
+    let reports = go(&w, plan_for(&w, &[&a, &b, &c]).confirm());
+    let outcomes: Vec<_> = reports.iter().map(|r| r.outcome).collect();
     assert_eq!(
         outcomes,
         [Outcome::Pushed(1), Outcome::PushFailed, Outcome::Pushed(1)]
     );
+    // A hook's refusal is plain, so nothing is added about the connection.
+    let seen = text(&reports[1]);
+    assert_eq!((seen.len(), seen[0]), (2, "no"), "{seen:?}");
     w.hook(&b, "pre-push", "exit 0");
     assert_eq!(
         go(&w, plan_for(&w, &[&b]).confirm())[0].outcome,
@@ -293,6 +298,24 @@ fn a_push_that_arrived_before_git_failed_is_unknown() {
     let seen = text(&reports[0]);
     assert!(seen.iter().any(|line| line.contains("aborted")), "{seen:?}");
     assert_eq!(seen.last(), Some(&MAY_HAVE_GONE));
+}
+
+#[test]
+fn a_connection_that_breaks_partway_is_mentioned() {
+    let w = World::new();
+    let r = w.repo("api");
+    let two = w.commit(&r, "two");
+    // Ends the server's git once it has moved the branch, before it answers.
+    let hook = w
+        .path()
+        .join("remotes/example/api.git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = "#!/bin/sh\n[ \"$1\" = committed ] && kill -9 $PPID\nexit 0\n";
+    executable(&hook, script);
+    let reports = go(&w, plan_for(&w, &[&r]).confirm());
+    assert_eq!(w.remote_tip("api", "main"), two.as_str());
+    assert_eq!(reports[0].outcome, Outcome::PushFailed);
+    assert_eq!(text(&reports[0]).last(), Some(&MAY_HAVE_ARRIVED));
 }
 
 #[test]
