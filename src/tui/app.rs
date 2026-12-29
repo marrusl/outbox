@@ -661,18 +661,26 @@ impl App {
         rows.position(|row| row.status.repo.path == status.repo.path)
     }
 
-    /// Give a row another status. If its commits are open, the highlighted one
-    /// stays highlighted and on its line, as far as the ends of the list allow.
+    /// Give a row another status.
     fn replace(&mut self, at: usize, status: RepoStatus) {
-        let ids = |app: &Self| -> Vec<_> {
-            let commits = app.commits().into_iter();
-            commits.map(|commit| commit.id.clone()).collect()
-        };
-        let before = ids(self);
+        let before = self.commit_ids();
         self.changed |= !self.rows[at].status.shows_same(&status);
         self.rows[at].status = status;
-        let after = ids(self);
-        // Also so for any row but the highlighted one.
+        self.follow_commit(&before);
+    }
+
+    /// The ids of `commits`.
+    fn commit_ids(&self) -> Vec<CommitId> {
+        let commits = self.commits().into_iter();
+        commits.map(|commit| commit.id.clone()).collect()
+    }
+
+    /// Call after every change of a status, with the `commit_ids` from before it.
+    /// If the commits are open, the highlighted one stays highlighted and on its
+    /// line, as far as the ends of the list allow.
+    fn follow_commit(&mut self, before: &[CommitId]) {
+        let after = self.commit_ids();
+        // Also so if it was not the status of the highlighted row.
         if before == after {
             return;
         }
@@ -918,6 +926,7 @@ impl App {
         self.load_error = None;
         self.next_pass = self.now.saturating_add(RECHECK);
         self.last_key = self.now;
+        let commits = self.commit_ids();
         sort(&mut statuses);
         let place = |row: &Row| {
             let path = &row.status.repo.path;
@@ -947,6 +956,7 @@ impl App {
             }
         });
         self.rows = rows.collect();
+        self.follow_commit(&commits);
     }
 
     /// Where the highlight goes when only the rows that have a `place` are left,
@@ -1239,7 +1249,8 @@ impl App {
                     | Outcome::Unknown
                     | Outcome::NotStarted => row.status.fetch_failed.take(),
                 };
-                self.rows[at].status = self.under_current_rules(at, after);
+                let status = self.under_current_rules(at, after);
+                self.replace(at, status);
             }
         }
         if report.outcome == Outcome::PushFailed {
@@ -2880,6 +2891,79 @@ pub(super) mod tests {
         let mut a = watching(&[older]);
         pass(&mut a, 40, std::slice::from_ref(&newer));
         assert_eq!(a.commits()[a.commit_cursor].id, newer.unpushed[0].id);
+    }
+
+    /// The highlighted commit and the line it is on, counted from the first one
+    /// shown.
+    fn highlight(app: &App) -> (CommitId, usize) {
+        let id = app.commits()[app.commit_cursor].id.clone();
+        (id, app.commit_cursor - app.commit_top)
+    }
+
+    #[test]
+    fn a_refresh_or_a_run_does_not_move_an_open_commit_list_either() {
+        const DOWN: &str = "Enter PgDn PgDn Up Up";
+        let all = sample("a", 20, 0);
+        let mut before = all.clone();
+        before.unpushed.drain(..2);
+        // Two commits more above the highlighted one, and one less.
+        let mut moved = all.clone();
+        moved.unpushed.remove(4);
+        let by_refresh = |now: &RepoStatus, open: &str| {
+            let mut a = app(&[before.clone(), sample("b", 1, 0)]);
+            press(&mut a, &format!("{DOWN}{open}"));
+            let was = (highlight(&a), a.commit_cursor);
+            assert_eq!(press(&mut a, "r"), [Effect::Refresh]);
+            // The other repo now comes first.
+            let statuses = vec![now.clone(), sample("b", 30, 0)];
+            a.update(Msg::Loaded(statuses, Empty::default()));
+            assert_eq!((label(&a), a.cursor), ("a", 1));
+            (a, was)
+        };
+        let by_run = |now: &RepoStatus, open: &str| {
+            let mut a = confirming_with(&[before.clone(), sample("b", 1, 0)]);
+            press(&mut a, &format!("y Esc {DOWN}{open}"));
+            let was = (highlight(&a), a.commit_cursor);
+            let report = Report {
+                repo: now.repo.clone(),
+                outcome: Outcome::PushFailed,
+                output: Vec::new(),
+                after: Some(now.clone()),
+            };
+            a.update(Msg::Batch(BatchEvent::Finished(report)));
+            (a, was)
+        };
+        type Replaced<'a> = &'a dyn Fn(&RepoStatus, &str) -> (App, ((CommitId, usize), usize));
+        for replaced in [&by_refresh as Replaced, &by_run] {
+            for (open, screen) in [("", Screen::Commits), (" Enter", Screen::Commit)] {
+                let (mut a, (was, cursor)) = replaced(&moved, open);
+                assert_eq!(a.screen, screen);
+                if screen == Screen::Commit {
+                    assert_eq!(a.open_commit.as_ref().unwrap().1, was.0);
+                    press(&mut a, "Esc");
+                }
+                assert_eq!((a.screen, highlight(&a)), (Screen::Commits, was.clone()));
+                assert_eq!(a.commit_cursor, cursor + 1);
+                // Without the highlighted commit, the place stays the same.
+                let mut gone = before.clone();
+                gone.unpushed.retain(|commit| commit.id != was.0);
+                let (mut a, _) = replaced(&gone, open);
+                if screen == Screen::Commit {
+                    press(&mut a, "Esc");
+                }
+                assert_eq!((a.commit_cursor, highlight(&a).1), (cursor, was.1));
+                // Or the last one is highlighted, if the list is shorter now.
+                gone.unpushed.truncate(3);
+                let (a, _) = replaced(&gone, open);
+                assert_eq!((a.commit_cursor, a.commit_top), (2, 0));
+            }
+        }
+
+        // With the table in front, the list starts at the newest commit.
+        let mut a = app(&[before.clone()]);
+        press(&mut a, &format!("{DOWN} Esc r"));
+        a.update(Msg::Loaded(vec![all.clone()], Empty::default()));
+        assert_eq!((a.commit_cursor, a.commit_top), (0, 0));
     }
 
     #[test]
