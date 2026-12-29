@@ -96,8 +96,8 @@ a branch other than `main` or `master`.
 
 `summary` for the same repos prints `2 repos, 3 commits to push`. If it prints
 nothing, that does not prove everything is pushed: repos with `push = false` are
-left out, only checked-out branches are counted, and the counts are as of the
-last fetch.
+left out, only the current checkout of each repo is counted, even with no branch
+checked out (a detached HEAD), and the counts are as of the last fetch.
 
 ```
 $ outbox push api website
@@ -173,9 +173,10 @@ push = false
   pull them. `push = true` does not override that.
 
 Every list is empty unless you set it. Paths start with `~/` or `/`. The search
-stops at each repo it finds, and skips hidden folders and symlinks. Linked worktrees and submodules are left out. A
-root or listed repo that is not there shows as `not found`. An unknown key or a
-bad value is an error that names the line.
+stops at each repo it finds, and skips hidden folders and symlinks. Linked
+worktrees and submodules are left out. A root or listed repo that is not there
+shows as `not found`. An unknown key or a bad value is an error that names the
+line.
 
 ## What it will not do
 
