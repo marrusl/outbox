@@ -140,16 +140,29 @@ fn is_repo(folder: &Path) -> bool {
 struct Folder {
     path: PathBuf,
     id: (u64, u64),
+    /// The nearest folder at or above it with a `.git`, by its id.
+    git_holder: Option<(u64, u64)>,
 }
 
 impl Folder {
     fn new(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         let id = disk_id(&path)?;
-        Ok(Self { path, id })
+        // A `.git` of any kind ends the search, so a rule on a linked worktree
+        // or a nested repo does not reach the repo around it.
+        let git_holder = path
+            .ancestors()
+            .find(|folder| fs::symlink_metadata(folder.join(GIT_FOLDER)).is_ok())
+            .and_then(|folder| disk_id(folder).ok());
+        Ok(Self {
+            path,
+            id,
+            git_holder,
+        })
     }
 
-    /// Whether `path` is this folder or below it. The ids matter because one
+    /// Whether the repo at `path` is this folder, below it or the one that
+    /// holds it. The ids matter because one
     /// folder can have two resolved paths: macOS also shows its data disk at
     /// `/System/Volumes/Data`, and Linux has bind mounts.
     fn covers(&self, path: &Path) -> bool {
@@ -157,6 +170,7 @@ impl Folder {
             || path
                 .ancestors()
                 .any(|folder| disk_id(folder).is_ok_and(|id| id == self.id))
+            || disk_id(path).is_ok_and(|id| Some(id) == self.git_holder)
     }
 }
 
@@ -431,6 +445,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_rule_inside_a_repo_protects_that_repo_only() {
+        let t = tree(&[
+            "w/api/.git",
+            "w/api/src/deep",
+            "w/api/notes/.git",
+            "w/api/tree/src",
+            "w/website/.git",
+        ]);
+        std::fs::write(t.join("w/api/file"), "").unwrap();
+        std::fs::write(t.join("w/api/tree/.git"), "gitdir: elsewhere").unwrap(); // a linked worktree
+        // Each rule, then whether `api` and the `notes` inside it may be pushed.
+        let wrong: Vec<_> = [
+            ("w/api/.git", false, false, true),
+            ("w/api/src", false, false, true),
+            ("w/api/src/deep", false, false, true),
+            ("w/api/file", false, false, true),
+            ("w/api", false, false, false),
+            ("w/api/notes", false, true, false),
+            ("w/api/notes/.git", false, true, false),
+            ("w/api/tree", false, true, true),
+            ("w/api/tree/src", false, true, true),
+            ("w/api/src", true, true, true),
+        ]
+        .into_iter()
+        .filter_map(|(path, push, api, notes)| {
+            let c = Config {
+                roots: vec![root(t.join("w"), 1)],
+                repos: vec![t.join("w/api/notes")],
+                rules: vec![Rule {
+                    path: t.join(path),
+                    push,
+                }],
+                ..Config::default()
+            };
+            let want = [
+                ("api".to_owned(), api, false),
+                ("notes".to_owned(), notes, false),
+                ("website".to_owned(), true, false),
+            ];
+            let got = rows(&c);
+            (got != want).then_some((path, push, got))
+        })
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
