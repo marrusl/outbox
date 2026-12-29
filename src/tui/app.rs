@@ -12,12 +12,14 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::batch::{BatchEvent, Job, Outcome, Report};
 use crate::cli::{in_total, sort, total};
 use crate::discover::Repo;
-use crate::push::{PushPlan, Shown};
+use crate::push::{PushPlan, REFRESH_TO_SEE, Shown};
 use crate::remote::PageUrl;
 use crate::status::{Block, Commit, RepoStatus, counted};
 use crate::text::Clean;
 use crate::tui::view::{self, Empty, TextLine};
 
+/// `REFRESH_TO_SEE`, with the key that does it here.
+const PRESS_R_TO_SEE: &str = "The remote has commits that are not here. Press r to see them.";
 const ALREADY_REFRESHING: &str = "Already refreshing.";
 
 /// What has the focus. With one pane, also what is shown.
@@ -760,6 +762,12 @@ impl App {
                     | Outcome::NotStarted => row.status.fetch_failed.take(),
                 };
                 row.status = after;
+            }
+        }
+        if report.outcome == Outcome::PushFailed {
+            let lines = report.output.iter_mut();
+            for line in lines.filter(|line| line.as_str() == REFRESH_TO_SEE) {
+                *line = Clean::new(PRESS_R_TO_SEE);
             }
         }
         let columns = view::output_columns(self.window.0);
@@ -2115,5 +2123,16 @@ pub(super) mod tests {
         }
         a.set_window(80, 124);
         assert_eq!(a.output_scroll, 0);
+    }
+
+    #[test]
+    fn a_rejected_push_names_the_key_that_refreshes() {
+        let mut a = confirming();
+        press(&mut a, "y");
+        let moved_on = "The remote has commits that are not here. Refresh to see them.";
+        finish_with(&mut a, "a", Outcome::PushFailed, 2, &["no", moved_on]);
+        let lines = output_text(&a).join(" ");
+        assert!(lines.contains("Press r to see them."), "{lines}");
+        assert!(!lines.contains("Refresh to see"), "{lines}");
     }
 }

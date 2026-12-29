@@ -583,6 +583,25 @@ fn steady_typing_does_not_keep_the_question_from_being_answered() {
 }
 
 #[test]
+fn a_rejected_push_says_which_key_shows_why() {
+    let w = World::new();
+    let r = behind(&w, "api", "theirs");
+    // The view must not know of the other commit, or it would say "diverged".
+    w.sh(&r, &["config", "remote.origin.uploadpack", "false"]);
+    w.commit(&r, "two");
+    let mut t = open(&w, &[]);
+    t.wait_screen("fetch failed");
+    t.send("P");
+    t.wait_screen(ARMED);
+    t.send("y");
+    t.wait_screen("1 failed.");
+    t.wait_screen("Press r to see");
+    w.sh(&r, &["config", "--unset", "remote.origin.uploadpack"]);
+    t.send("r");
+    t.wait_screen("diverged");
+}
+
+#[test]
 fn a_question_out_of_sight_cannot_be_answered() {
     let w = World::new();
     let r = w.repo("api");

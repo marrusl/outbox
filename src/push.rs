@@ -21,6 +21,9 @@ const UP_TO_DATE: &str = "=";
 const REFUSED: &str = "!";
 /// Why git refuses when the remote has commits this repo lacks.
 const REMOTE_MOVED_ON: [&str; 2] = ["fetch first", "non-fast-forward"];
+/// Said when the remote refused for that reason.
+pub(crate) const REFRESH_TO_SEE: &str =
+    "The remote has commits that are not here. Refresh to see them.";
 /// Between the columns of a heading.
 const GAP: &str = "   ";
 
@@ -381,7 +384,7 @@ fn result(
     }
     if outcome == Outcome::PushFailed {
         if last_own.is_some_and(LineAbout::remote_moved_on) {
-            add("The remote has commits that are not here. Refresh to see them.");
+            add(REFRESH_TO_SEE);
         }
         match out.end {
             End::Exited(0) => add("git did not say what became of this push."),
