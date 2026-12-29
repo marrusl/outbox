@@ -278,10 +278,12 @@ impl RepoStatus {
         }
     }
 
-    /// How many commits are unpushed. None for a `pull only` repo, whose count
-    /// is never shown, and for an entry with no repo to count in.
+    /// How many commits are unpushed. None for a repo that could not be read,
+    /// where the count is not known, for a `pull only` repo, whose count is
+    /// never shown, and for an entry with no repo to count in.
     pub fn push_count(&self) -> Option<usize> {
-        self.repo.may_push.then_some(self.unpushed.len())
+        let known = !matches!(self.push, Err(Block::ReadFailed(_)));
+        (known && self.repo.may_push).then_some(self.unpushed.len())
     }
 
     /// The State column: what blocks the repo or, failing that, what is worth
@@ -850,7 +852,9 @@ mod tests {
         let idle = sample("api", 0, 0);
         assert_eq!((idle.state().as_str(), idle.recent.len()), ("", 10));
         let blocked = |block| failed(topic(sample_blocked("api", 1, block)));
+        let unread = blocked(Block::ReadFailed(Vec::new()));
         let cases = [
+            (unread, "read failed", None),
             (blocked(Block::Diverged), "diverged", Some(1)),
             (blocked(Block::PushElsewhere), "push elsewhere", Some(1)),
             (blocked(Block::PullOnly), "pull only", None),

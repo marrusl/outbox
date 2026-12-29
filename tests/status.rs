@@ -571,6 +571,7 @@ fn a_missing_commit_is_not_a_count_of_zero() {
     std::fs::remove_file(r.join(".git/objects").join(folder).join(file)).unwrap();
     let s = see(&w, &r);
     assert_eq!((s.state().as_str(), s.pull.is_ok()), ("read failed", false));
+    assert_eq!(s.push_count(), None);
     assert!(reason(&s).contains(two.as_str()), "{}", reason(&s));
 }
 
