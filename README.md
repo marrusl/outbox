@@ -356,7 +356,10 @@ stuck one.
 - The setup cannot take a folder name with a comma, or a folder with no repos
   yet. Add those to the config by hand.
 - In bash and zsh, Tab reads a `--config` path as typed, except for quotes and a
-  leading `~/`. With a variable in the path, it offers no repo names.
+  leading `~/`. With a variable in the path, it offers no repo names. Write
+  `--config ~/path` with a space: in `--config=~/path` neither shell expands the
+  `~`, so the file is not found. In bash, fish and zsh, Tab uses a `--config`
+  only if it comes before the cursor.
 - Linux distributions other than Fedora are untested, and there are no ready-built
   binaries.
 
