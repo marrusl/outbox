@@ -21,7 +21,7 @@
 ```sh
 podman run --rm --init --security-opt label=disable -v "$PWD":/src:ro -w /src \
   -e CARGO_TARGET_DIR=/tmp/target -e INSTA_UPDATE=no fedora:latest \
-  sh -c 'dnf install -y git fish gcc cargo rustfmt clippy && scripts/check'
+  sh -c 'dnf install -y git fish zsh gcc cargo rustfmt clippy && scripts/check'
 ```
 
 `--init` matters: without it nothing clears dead processes in the container, and the tests that check for leftovers fail.

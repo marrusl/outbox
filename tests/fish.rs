@@ -74,6 +74,7 @@ fn completes_commands_and_repos() {
     assert_eq!(complete(&format!("outbox --config {c} api ")), [""; 0]);
     assert_eq!(complete("outbox status --f"), ["--fetch"]);
     assert_eq!(complete("outbox status "), [""; 0]);
+    assert_eq!(complete("outbox completions "), ["bash", "fish", "zsh"]);
 }
 
 #[test]

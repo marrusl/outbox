@@ -514,3 +514,222 @@ impl Drop for Term {
         }
     }
 }
+
+/// The keys that insert every offer at once. Bash has them, and the zsh tests
+/// bind them.
+const INSERT_ALL: &str = "\x1b*";
+
+/// An interactive shell. Tab gets the repo names from the real binary, but an
+/// `outbox` command that is run only leaves the words it got in a file.
+pub struct Shell {
+    term: Term,
+    ran: PathBuf,
+    /// The number in the prompt it shows now.
+    prompt: usize,
+}
+
+impl Shell {
+    /// Start this shell with an empty environment and run the setup line.
+    pub fn start(w: &World, shell: &[&str], setup: &str) -> Self {
+        let (bin, ran) = (w.path().join("bin"), w.path().join("ran"));
+        std::fs::create_dir_all(&bin).unwrap();
+        executable(
+            &bin.join("outbox"),
+            &format!(
+                "#!/bin/sh
+case \"$*\" in *__names) exec '{}' \"$@\" ;; esac
+printf '%s\\0' \"$@\" >'{ran}.new' && mv '{ran}.new' '{ran}'\n",
+                env!("CARGO_BIN_EXE_outbox"),
+                ran = ran.display()
+            ),
+        );
+        let path = std::env::var("PATH").unwrap();
+        // An unknown locale would make bash read an accent as several keys.
+        let locale = if cfg!(target_os = "macos") {
+            "en_US.UTF-8"
+        } else {
+            "C.UTF-8"
+        };
+        let mut variables = vec![
+            format!("PATH={}:{path}", bin.display()),
+            format!("LC_ALL={locale}"),
+            "TERM=xterm".to_owned(),
+            "INPUTRC=/dev/null".to_owned(),
+        ];
+        for (name, value) in w.env() {
+            variables.push(format!("{}={}", name.display(), value.display()));
+        }
+        let mut command = vec!["/usr/bin/env", "-i"];
+        command.extend(variables.iter().map(String::as_str));
+        command.extend(shell);
+        // Wide, so that no line wraps.
+        let mut term = Term::program(w, &command, 400, 50, &[]);
+        // The number tells a new prompt from one that is drawn again.
+        let count =
+            r#"n=0; PROMPT_COMMAND='PS1="ready-$((++n))> "'; precmd() { eval "$PROMPT_COMMAND"; }"#;
+        term.send(&format!("{count}; {setup}\r"));
+        term.wait_screen("ready-1> ");
+        Self {
+            term,
+            ran,
+            prompt: 1,
+        }
+    }
+
+    /// Type these keys and Enter. Returns the words that `outbox` then got.
+    pub fn run(&mut self, keys: &str) -> Vec<String> {
+        std::fs::remove_file(&self.ran).ok();
+        self.term.send(keys);
+        self.term.send("\r");
+        self.prompt += 1;
+        self.term.wait_screen(&format!("ready-{}> ", self.prompt));
+        let words = std::fs::read_to_string(&self.ran)
+            .unwrap_or_else(|_| panic!("{keys:?}: {}", self.term.screen().contents()));
+        words.split_terminator('\0').map(str::to_owned).collect()
+    }
+
+    /// What the shell offers at the end of this line, sorted. Use `run` for a
+    /// line with quotes.
+    pub fn offered(&mut self, line: &str) -> Vec<String> {
+        let typed = line.split(' ').count() - 2; // not `outbox` and the last word
+        let mut words = self.run(&format!("{line}{INSERT_ALL}"));
+        let mut offers = words.split_off(typed);
+        offers.sort();
+        offers
+    }
+
+    /// Type these keys and wait for a text on the screen.
+    pub fn shows(&mut self, keys: &str, text: &str) {
+        self.term.send(keys);
+        self.term.wait_screen(text);
+    }
+
+    /// What is on the screen, without the spaces at the ends of lines.
+    pub fn screen(&self) -> String {
+        let screen = self.term.screen().contents();
+        screen
+            .lines()
+            .map(|line| line.trim_end().to_owned() + "\n")
+            .collect()
+    }
+}
+
+/// What bash and zsh both have to do.
+pub fn completes_like_fish(w: &World, mut shell: Shell) {
+    // The odd ones would run a command, or end up as other words, if a shell
+    // read them again. The first two would leave a file.
+    let odd = [
+        "$(touch ran-1)",
+        "`touch ran-2`",
+        "it's \"1\" & !! \\n",
+        "*",
+        "a:b c",
+        "k=v w",
+        "~",
+        "#1",
+    ];
+    let mut repos = vec!["api", "Website", "my notes"];
+    repos.extend(odd);
+    for repo in &repos {
+        w.repo(repo);
+    }
+    repos.sort();
+    let c = w.config("roots = [\"{w}/work\"]\nrepos = [\"{w}/gone\"]");
+    let (c, none) = (c.display(), [""; 0]);
+
+    let commands = ["completions", "pull", "push", "status", "summary"];
+    for line in ["outbox ", &format!("outbox --config {c} ")] {
+        assert_eq!(shell.offered(line), commands, "{line}");
+    }
+    for line in [
+        format!("outbox --config {c} push "),
+        format!("outbox --config={c} pull "),
+        format!("outbox pull --config {c} "),
+        format!("outbox push api --config={c} "),
+    ] {
+        assert_eq!(shell.offered(&line), repos, "{line}");
+    }
+    for (line, offers) in [
+        (format!("outbox --config={c} push W"), &["Website"][..]),
+        (format!("outbox --config {c} api "), &none),
+        (format!("outbox --config {c} status "), &none),
+        ("outbox status ".to_owned(), &none),
+        ("outbox status --f".to_owned(), &["--fetch"]),
+        ("outbox status --".to_owned(), &["--config", "--fetch"]),
+        ("outbox api --".to_owned(), &["--config"]),
+        ("outbox completions ".to_owned(), &["bash", "fish", "zsh"]),
+        ("outbox stat".to_owned(), &["status"]),
+    ] {
+        // Without an offer the line stays as it was typed.
+        let offered = shell.offered(&line);
+        assert_eq!(offered, offers, "{line}");
+    }
+
+    // Tab in the middle of a name, inside and outside quotes.
+    let typed = [
+        ("my", "my notes"),
+        ("my\\ n", "my notes"),
+        ("\"my", "my notes"),
+        ("'my n", "my notes"),
+        ("\\$", odd[0]),
+        ("'$", odd[0]),
+        ("\"\\$", odd[0]),
+        ("\\`", odd[1]),
+        ("it", odd[2]),
+        ("\"it", odd[2]),
+        ("'it", odd[2]),
+        ("a:", odd[4]),
+        ("k=", odd[5]),
+    ];
+    for (keys, name) in typed {
+        let ran = shell.run(&format!("outbox --config={c} push {keys}\t"));
+        assert_eq!(ran[1..], ["push", name], "{keys}");
+    }
+
+    // A config whose path needs a quote, below the home folder.
+    let folder = w.path().join("home/caf\u{e9} (1)");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("it's.toml");
+    std::fs::copy(w.path().join("config.toml"), &file).unwrap();
+    let (home, file) = (w.path().join("home"), file.to_str().unwrap());
+    let home = home.display();
+    let in_one = format!("--config={file}");
+    for (keys, want) in [
+        ("--config ~/ca\tit\tpush my\t", &["--config", file][..]),
+        (&format!("--config={home}/ca\tit\tpush my\t"), &[&in_one]),
+        (
+            &format!("push --config \"{home}/ca\tit\tmy\t"),
+            &["--config", file],
+        ),
+        (
+            "--config ~/'caf\u{e9} (1)'/it\\'s.toml push my\t",
+            &["--config", file],
+        ),
+        (&format!("push --config=\"{file}\" my\t"), &[&in_one]),
+    ] {
+        let mut ran = shell.run(&format!("outbox {keys}"));
+        assert_eq!(ran.pop().unwrap(), "my notes", "{keys}");
+        ran.retain(|word| word != "push");
+        assert_eq!(ran, want, "{keys}");
+    }
+
+    // The folder that the names would run in.
+    for left in ["ran-1", "ran-2"] {
+        assert!(!w.path().join(left).exists(), "{left}");
+    }
+}
+
+/// With a broken or missing config, Tab offers no repo and prints nothing.
+pub fn stays_quiet(w: &World, mut shell: Shell) {
+    let bad = w.config("rots = []");
+    for config in [bad.to_str().unwrap(), "/nope.toml"] {
+        let before = shell.screen();
+        // The `x` shows once the shell is done with the Tabs. The check is before
+        // Enter, because bash 3.2 on macOS now and then prints an error of its own
+        // ("child setpgid") when it starts any command.
+        let line = format!("outbox --config {config} push x");
+        shell.shows(&line.replace("push x", "push \t\tx"), &line);
+        assert_eq!(shell.screen(), format!("{} {line}\n", before.trim_end()));
+        assert_eq!(shell.run(""), ["--config", config, "push", "x"]);
+    }
+}

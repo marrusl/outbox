@@ -34,8 +34,12 @@ pub const USAGE: u8 = 2;
 /// Exit code: stopped by Ctrl+C.
 pub const INTERRUPTED: u8 = 130;
 
+/// What `completions bash` prints.
+const BASH_SCRIPT: &str = include_str!("../completions/outbox.bash");
 /// What `completions fish` prints.
 const FISH_SCRIPT: &str = include_str!("../completions/outbox.fish");
+/// What `completions zsh` prints.
+const ZSH_SCRIPT: &str = include_str!("../completions/outbox.zsh");
 /// What `summary` prints when its count may leave something out.
 const SETUP_PROBLEM: &str = "outbox: setup problem, run \"outbox status\"\n";
 /// The heading of the name column.
@@ -105,7 +109,7 @@ pub enum CliCommand {
         /// The shell to complete in
         shell: Shell,
     },
-    /// Print the repo names, one a line, for the completion script
+    /// Print the repo names, one a line, for the completion scripts
     #[command(name = "__names", hide = true)]
     Names,
 }
@@ -113,8 +117,12 @@ pub enum CliCommand {
 /// The shells that Tab completion is written for.
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Shell {
+    /// The bash shell
+    Bash,
     /// The fish shell
     Fish,
+    /// The zsh shell
+    Zsh,
 }
 
 /// Run a command, writing results to `out` and errors to stderr. Returns the exit code.
@@ -128,8 +136,13 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> u8 {
     let refused = cfg!(debug_assertions) && explicit.is_none() && first_run.is_none();
     match cli.command {
         // The script is fixed, so it needs no config.
-        Some(CliCommand::Completions { shell: Shell::Fish }) => {
-            return print(out, FISH_SCRIPT, DONE);
+        Some(CliCommand::Completions { shell }) => {
+            let script = match shell {
+                Shell::Bash => BASH_SCRIPT,
+                Shell::Fish => FISH_SCRIPT,
+                Shell::Zsh => ZSH_SCRIPT,
+            };
+            return print(out, script, DONE);
         }
         // It runs while a person types, so it says nothing.
         Some(CliCommand::Names) if refused => return DONE,
@@ -820,7 +833,9 @@ mod tests {
             Some(CliCommand::Summary) => ("summary", &[]),
             Some(CliCommand::Pull { repos }) => ("pull", repos),
             Some(CliCommand::Push { repos }) => ("push", repos),
+            Some(CliCommand::Completions { shell: Shell::Bash }) => ("completions bash", &[]),
             Some(CliCommand::Completions { shell: Shell::Fish }) => ("completions fish", &[]),
+            Some(CliCommand::Completions { shell: Shell::Zsh }) => ("completions zsh", &[]),
             Some(CliCommand::Names) => ("__names", &[]),
         };
         let words = names.iter().map(String::as_str);
@@ -862,7 +877,9 @@ mod tests {
             ("summary", "summary"),
             ("pull api", "pull api"),
             ("push api web", "push api web"),
+            ("completions bash", "completions bash"),
             ("completions fish", "completions fish"),
+            ("completions zsh", "completions zsh"),
         ] {
             for line in [
                 format!("--config c {words}"),

@@ -19,16 +19,16 @@ brew install marrusl/tap/outbox
 ```
 
 This builds `outbox` from source, so Homebrew installs Rust for the build. It
-also installs the fish completion. It does not install git: `outbox` runs the one
-on your `PATH`.
+also installs the [Tab completion](#tab-completion) for bash, fish and zsh. It
+does not install git: `outbox` runs the one on your `PATH`.
 
 ### From source
 
 You need Rust 1.88 or newer. On Fedora, install what the build and `outbox` need
-first (fish is only needed for completion and the greeting below):
+first:
 
 ```sh
-sudo dnf install cargo gcc git fish
+sudo dnf install cargo gcc git
 ```
 
 Then, from a checkout of this repository:
@@ -146,7 +146,7 @@ Set `NO_COLOR=1` to turn colors off.
 | `outbox summary` | Prints one line if commits are waiting | Never |
 | `outbox pull [repo...]` | Fast-forwards the named repos, or all | Yes |
 | `outbox push [repo...]` | Fetches, lists commits, asks, then pushes the named repos, or all | Yes |
-| `outbox completions fish` | Prints the fish completion script | Never |
+| `outbox completions <shell>` | Prints the completion script for `bash`, `fish` or `zsh` | Never |
 
 `--config <path>` works with any command and uses that file instead of the usual
 one.
@@ -271,15 +271,40 @@ It runs your installed `git`, so your git hooks run as usual, including
 `pre-push` on a push. It also will not push a repo if git would send the branch
 somewhere other than its upstream.
 
-## fish
+## Tab completion
 
-Homebrew installs completion for commands and repo names. After an install from
-source, do it yourself:
+Tab completes commands, options and repo names in bash, fish and zsh. Repo names
+come from your config and folders, so Tab contacts no remote.
+
+**fish.** Homebrew sets it up. After an install from source, run:
 
 ```fish
 mkdir -p ~/.config/fish/completions
 outbox completions fish > ~/.config/fish/completions/outbox.fish
 ```
+
+**bash.** Add this line to `~/.bashrc`, or to `~/.bash_profile` on macOS:
+
+```bash
+eval "$(outbox completions bash)"
+```
+
+You do not need it if you installed `outbox` with Homebrew and have already set
+up Homebrew's `bash-completion@2`. That package does not work with the bash 3.2
+that comes with macOS, but this line does.
+
+**zsh.** After an install from source, add this to `~/.zshrc`, below the line that
+runs `compinit`:
+
+```zsh
+source <(outbox completions zsh)
+```
+
+If no line there runs `compinit`, add `autoload -Uz compinit && compinit` first.
+With Homebrew you need only `compinit`, as long as Homebrew's `site-functions`
+folder is on `fpath` before it runs. `eval "$(brew shellenv)"` puts it there.
+
+## fish greeting
 
 To see what is waiting each time you open a shell, put this in
 `~/.config/fish/functions/fish_greeting.fish`, and create that folder if it is
@@ -330,13 +355,16 @@ stuck one.
   the repo.
 - The setup cannot take a folder name with a comma, or a folder with no repos
   yet. Add those to the config by hand.
-- Completion is for fish only. Linux distributions other than Fedora are
-  untested, and there are no ready-built binaries.
+- In bash and zsh, Tab reads a `--config` path as typed, except for quotes and a
+  leading `~/`. With a variable in the path, it offers no repo names.
+- Linux distributions other than Fedora are untested, and there are no ready-built
+  binaries.
 
 ## Building and testing
 
-`scripts/check` runs the format check, clippy and the tests. The tests need fish,
-and on Fedora the checks also need `rustfmt` and `clippy`. [AGENTS.md](AGENTS.md)
+`scripts/check` runs the format check, clippy and the tests. The tests
+skip completion in any of bash, fish and zsh that is not installed. On Fedora the
+checks also need `rustfmt` and `clippy`. [AGENTS.md](AGENTS.md)
 holds the rules for changes.
 
 ## Releasing
@@ -355,9 +383,9 @@ holds the rules for changes.
 Do not move a tag once it is pushed. A tag ruleset on GitHub can prevent that.
 
 To move from an install from source to the Homebrew one, run
-`cargo uninstall outbox`, remove `~/.config/fish/completions/outbox.fish`, and
-then `brew install` it. Otherwise the old program or completion can still be
-used.
+`cargo uninstall outbox`, remove `~/.config/fish/completions/outbox.fish` and any
+`outbox completions` line in your zsh startup file, and then `brew install` it.
+Otherwise the old program or completion can still be used. The bash line can stay.
 
 ## License
 

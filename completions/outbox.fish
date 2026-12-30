@@ -45,7 +45,7 @@ complete -c outbox -n __outbox_first -a push -d 'List commits, ask, then push'
 complete -c outbox -n __outbox_first -a pull -d 'Fast-forward from the remote'
 complete -c outbox -n __outbox_first -a status -d 'Print the table'
 complete -c outbox -n __outbox_first -a summary -d 'One line, or nothing'
-complete -c outbox -n __outbox_first -a completions -d 'Print this script'
+complete -c outbox -n __outbox_first -a completions -d 'Print a completion script'
 complete -c outbox -n '__fish_seen_subcommand_from status' -l fetch -d 'Fetch first'
-complete -c outbox -n '__fish_seen_subcommand_from completions' -a fish
+complete -c outbox -n '__fish_seen_subcommand_from completions' -a 'bash fish zsh'
 complete -c outbox -n __outbox_wants_repos -a '(__outbox_repos)' -d Repo
